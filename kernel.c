@@ -178,14 +178,18 @@ int VirtualAddressMappingPhysical(const UINTN va, UINTN *pa) {
     }
     VIRTUAL_ADDRESS_PARSER vpa = {0};
     VirtualAddressParser(va, &vpa);
-    UINTN PML4Box = PML4PhysicalStartAddress + vpa.PML4Index * TABLE_STEP;
-    if ((*(UINTN *) PML4Box & PERMISSION_MASK_RW) == 0) return VA_NO_MAPPING;
-    UINTN PDPTBox = *(UINTN *) PML4PhysicalStartAddress + vpa.PDPTIndex * TABLE_STEP;
-    if ((*(UINTN *) PDPTBox & PERMISSION_MASK_RW) == 0) return VA_NO_MAPPING;
-    UINTN PDBox = *(UINTN *) PDPTPhysicalStartAddress + vpa.PDIndex * TABLE_STEP;
-    if ((*(UINTN *) PDBox & PERMISSION_MASK_RW) == 0) return VA_NO_MAPPING;
-    UINTN DBox = *(UINTN *) PDPhysicalStartAddress + vpa.DIndex * TABLE_STEP;
-    *pa = *(UINTN *) DBox + vpa.PageOffset;
+    UINTN entry = PML4PhysicalStartAddress + vpa.PML4Index * TABLE_STEP;
+    if (*(UINTN *) entry & 1ULL) return VA_NO_MAPPING;
+    UINTN pdptBase = entry & ~0xFFFULL;
+    entry = *(UINTN *) pdptBase + vpa.PDPTIndex * TABLE_STEP;
+    if (*(UINTN *) entry & 1ULL) return VA_NO_MAPPING;
+    UINTN pdBase = entry & ~0xFFFULL;
+    entry = *(UINTN *) pdBase + vpa.PDIndex * TABLE_STEP;
+    if (*(UINTN *) entry & 1ULL) return VA_NO_MAPPING;
+    UINTN dBase = entry & ~0xFFFULL;
+    entry = *(UINTN *) dBase + vpa.DIndex * TABLE_STEP;
+    if (*(UINTN *) entry & 1ULL) return VA_NO_MAPPING;
+    *pa = *(UINTN *) entry + vpa.PageOffset;
     return SUCCESSFUL;
 }
 
@@ -330,7 +334,7 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     status = VirtualAddressCreatePhysical(0x000052B6D9ABCDEF, P);
     if (status) {
         pos = 0;
-        pos = append_ascii2string(message,pos,"0x000052B6D9ABCDEF:");
+        pos = append_ascii2string(message, pos, "0x000052B6D9ABCDEF:");
         pos = append_ascii2string(message, pos, "VirtualAddressCreatePhysical failure!");
         pos = append_ascii2string(message, pos, "\r\n");
         message[pos] = 0;
@@ -341,7 +345,7 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     status = VirtualAddressMappingPhysical(0x000052B6D9ABCDEF, &physicalAddress);
     if (status) {
         pos = 0;
-        pos = append_ascii2string(message,pos,"0x000052B6D9ABCDEF:");
+        pos = append_ascii2string(message, pos, "0x000052B6D9ABCDEF:");
         pos = append_ascii2string(message, pos, "VirtualAddressMappingPhysical failure!");
         pos = append_ascii2string(message, pos, "\r\n");
         message[pos] = 0;
@@ -352,7 +356,7 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     status = VirtualAddressMappingPhysical(0x000052B6D9ABD000, &physicalAddress);
     if (status) {
         pos = 0;
-        pos = append_ascii2string(message,pos,"0x000052B6D9ABD000:");
+        pos = append_ascii2string(message, pos, "0x000052B6D9ABD000:");
         pos = append_ascii2string(message, pos, "VirtualAddressMappingPhysical failure!");
         pos = append_ascii2string(message, pos, "\r\n");
         message[pos] = 0;

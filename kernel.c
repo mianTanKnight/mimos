@@ -1,0 +1,487 @@
+//
+// 2026/11/28.
+//
+#include <stddef.h>
+#include "mimint.h"
+#include "mimstring.h"
+
+//  Microsoft x64 ABI
+typedef unsigned long long EFI_STATUS;
+
+typedef struct _EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL
+EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL;
+
+typedef EFI_STATUS (*EFI_TEXT_STRING)(
+    EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This,
+    CHAR16 *String
+);
+
+// typedef struct {
+//     EFI_TABLE_HEADER                  Hdr;              // 0x00 (24)
+//     CHAR16                           *FirmwareVendor;   // 0x18
+//     UINT32                            FirmwareRevision;   // 0x20
+//     UINT32                            _pad0;              // 0x24 显式补齐
+//     EFI_HANDLE                        ConsoleInHandle;  // 0x28
+//     void                             *ConIn;            // 0x30
+//     EFI_HANDLE                        ConsoleOutHandle; // 0x38
+//     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *ConOut;           // 0x40  <-- 与 [r8+0x40] 对应
+//     EFI_HANDLE                        StandardErrorHandle;
+//     void                             *StdErr;
+//     void                             *RuntimeServices;
+//     void                             *BootServices;
+//     UINTN                             NumberOfTableEntries;
+//     void                             *ConfigurationTable;
+// } EFI_SYSTEM_TABLE;
+
+//
+// typedef struct {
+//     EFI_TABLE_HEADER                  Hdr;
+//
+//     CHAR16                            *FirmwareVendor;
+//     UINT32                            FirmwareRevision;
+//
+//     EFI_HANDLE                        ConsoleInHandle;
+//     EFI_SIMPLE_TEXT_INPUT_PROTOCOL    *ConIn;
+//
+//     EFI_HANDLE                        ConsoleOutHandle;
+//     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL   *ConOut;
+//
+//     EFI_HANDLE                        StandardErrorHandle;
+//     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL   *StdErr;
+//
+//     EFI_RUNTIME_SERVICES              *RuntimeServices;
+//     EFI_BOOT_SERVICES                 *BootServices;
+//
+//     UINTN                             NumberOfTableEntries;
+//     EFI_CONFIGURATION_TABLE           *ConfigurationTable;
+//
+// } EFI_SYSTEM_TABLE;
+
+typedef UINT64 EFI_PHYSICAL_ADDRESS;
+typedef UINT64 EFI_VIRTUAL_ADDRESS;
+
+typedef struct {
+    UINT32 Type; /* 0x00 */
+    UINT32 Pad; /* 0x04 */
+    EFI_PHYSICAL_ADDRESS PhysicalStart; /* 0x08 */
+    EFI_VIRTUAL_ADDRESS VirtualStart; /* 0x10 */
+    UINT64 NumberOfPages; /* 0x18 */
+    UINT64 Attribute; /* 0x20 */
+} EFI_MEMORY_DESCRIPTOR; /* sizeof = 0x28 = 40 */
+
+typedef struct {
+    void *buffer_address;
+    UINTN size;
+    UINTN map_key;
+    UINTN descriptor_size;
+    UINT32 descriptor_version;
+    UINTN total_pages;
+} BOOT_INFO;
+
+typedef EFI_STATUS (*EFI_GET_MEMORY_MAP)(
+    UINTN *MemoryMapSize,
+    EFI_MEMORY_DESCRIPTOR *MemoryMap,
+    UINTN *MapKey,
+    UINTN *DescriptorSize,
+    UINT32 *DescriptorVersion
+);
+
+typedef EFI_STATUS (*EXIT_BOOT_SERVICES)(
+    void *image_handle,
+    UINTN map_key
+);
+
+typedef EFI_STATUS (*EFI_ALLOCATE_POOL)(
+    UINT8 PoolType,
+    UINTN Size,
+    void **Buffer
+);
+
+typedef EFI_STATUS (*EFI_FREE_POOL)(
+    void *Buffer
+);
+
+typedef struct {
+    UINTN descriptor_size;
+    // descriptors point
+    EFI_MEMORY_DESCRIPTOR *memory_map;
+    UINTN descriptor_page_offset;
+    UINTN map_indexs_cursor;
+    UINTN map_idexs_len;
+    // index flexibility array point
+    UINTN map_idxs[];
+} M_DESCRIPTOR_;
+
+//------------------------Virtual address Mapping----------------------------//
+// problem 1 : How many Virtual Address ?
+// 以48位虚拟地址为例, 低 12 为 offset (页内)
+// 那么存在 2^{36}(total count) * 8 byte(size) = 512 GiB
+// 如果我们使用 512Gb 的内存数组大小 可以储存所有可能的虚拟地址(单位是 page)
+// index(Virtual address) -> value(Physical address) -> 时间复杂度是: O1
+// 这种内存消耗是不可实现的
+
+// solving ideas:
+// 因为 total count 是 2^{36}
+// 那么 page -> 4096 -> 8 * 512
+// 也就是说 4 个 page 的笛卡尔组合是 512^{4} * 8 = 2^{36}  * 8= 512 GiB
+// 我们需要把 Virtual Address 拆成 4个 index (组合唯一)
+
+// Like :
+//  V -> [table A](A index) -> [table B](B index) -> [table C](C index) -> [table D](D index) -> P
+// 位范围	63–48	47–39	38–30	29–21    20–12	  11–0
+// 位数	   16 位	 9b	    9b      9b	     9b	      12b
+// 含义	  重复第47位    Aindex  Bindex  Cindex  Dindex	  PageOffset
+// 9b = 9bit = 2^{9}
+
+//--------------------------------------------------------------------------//
+#define SUCCESSFUL 0
+#define TABLE_STEP 8
+#define PERMISSION_MASK_RW  0x0000000000000003ULL
+static M_DESCRIPTOR_ *m_descriptor = NULL;
+
+static UINTN PML4PhysicalStartAddress = 0;
+static UINTN PDPTPhysicalStartAddress = 0;
+static UINTN PDPhysicalStartAddress = 0;
+static UINTN DPhysicalStartAddress = 0;
+
+typedef struct {
+    unsigned int PML4Index;
+    unsigned int PDPTIndex;
+    unsigned int PDIndex;
+    unsigned int DIndex;
+    unsigned int PageOffset;
+} VIRTUAL_ADDRESS_PARSER;
+
+
+int VirtualAddressParser(const UINTN va, VIRTUAL_ADDRESS_PARSER *vap) {
+    //  V -> [table A](A index) -> [table B](B index) -> [table C](C index) -> [table D](D index) -> P
+    // 位范围	63–48	47–39	38–30	29–21    20–12	  11–0
+    // 位数	   16 位	 9b	    9b      9b	     9b	      12b
+    // 含义	  重复第47位  Aindex  Bindex  Cindex  Dindex	  PageOffset
+    if (vap == NULL) return 1;
+    vap->PML4Index = va >> 39 & 0x00000000000001FFULL;
+    vap->PDPTIndex = va >> 30 & 0x00000000000001FFULL;
+    vap->PDIndex = va >> 21 & 0x00000000000001FFULL;
+    vap->DIndex = va >> 12 & 0x00000000000001FFULL;
+    vap->PageOffset = va & 0x0000000000000FFFULL;
+    return 0;
+}
+
+
+#define VA_NO_MAPPING 1
+#define VA_NO_MAPPING_TABLE 2
+
+int VirtualAddressMappingPhysical(const UINTN va, UINTN *pa) {
+    if (PML4PhysicalStartAddress == 0 || PDPTPhysicalStartAddress == 0 || PDPhysicalStartAddress == 0 ||
+        DPhysicalStartAddress == 0) {
+        return VA_NO_MAPPING_TABLE;
+    }
+    VIRTUAL_ADDRESS_PARSER vpa = {0};
+    VirtualAddressParser(va, &vpa);
+    UINTN PML4Box = PML4PhysicalStartAddress + vpa.PML4Index * TABLE_STEP;
+    if ((*(UINTN *) PML4Box & PERMISSION_MASK_RW) == 0) return VA_NO_MAPPING;
+    UINTN PDPTBox = *(UINTN *) PML4PhysicalStartAddress + vpa.PDPTIndex * TABLE_STEP;
+    if ((*(UINTN *) PDPTBox & PERMISSION_MASK_RW) == 0) return VA_NO_MAPPING;
+    UINTN PDBox = *(UINTN *) PDPTPhysicalStartAddress + vpa.PDIndex * TABLE_STEP;
+    if ((*(UINTN *) PDBox & PERMISSION_MASK_RW) == 0) return VA_NO_MAPPING;
+    UINTN DBox = *(UINTN *) PDPhysicalStartAddress + vpa.DIndex * TABLE_STEP;
+    *pa = *(UINTN *) DBox + vpa.PageOffset;
+    return SUCCESSFUL;
+}
+
+int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
+    if (PML4PhysicalStartAddress == 0 || PDPTPhysicalStartAddress == 0 || PDPhysicalStartAddress == 0 ||
+        DPhysicalStartAddress == 0) {
+        return VA_NO_MAPPING_TABLE;
+    }
+    VIRTUAL_ADDRESS_PARSER vpa = {0};
+    VirtualAddressParser(va, &vpa);
+    *(UINTN *) (PML4PhysicalStartAddress + vpa.PML4Index * TABLE_STEP) = PDPTPhysicalStartAddress | PERMISSION_MASK_RW;
+    *(UINTN *) (PDPTPhysicalStartAddress + vpa.PDPTIndex * TABLE_STEP) = PDPhysicalStartAddress | PERMISSION_MASK_RW;
+    *(UINTN *) (PDPhysicalStartAddress + vpa.PDIndex * TABLE_STEP) = DPhysicalStartAddress | PERMISSION_MASK_RW;
+    *(UINTN *) (DPhysicalStartAddress + vpa.DIndex * TABLE_STEP) = pa;
+    return SUCCESSFUL;
+}
+
+
+#define ALLOCATE_FAILURE 1
+#define ALLOCATE_MAX_LIMIT 2
+
+int AllocatePage(void *ret) {
+    // m_descriptor->descriptor_size:0x0000000000000030
+    // m_descriptor->descriptor_page_offset:0x0000000000000000
+    // m_descriptor->map_idexs_len:0x0000000000000007
+    // m_descriptor->map_idexs:
+    // 0x0000000000000001
+    // 0x0000000000000002
+    // 0x0000000000000004
+    // 0x0000000000000006
+    // 0x0000000000000009
+    // 0x000000000000000B
+    // 0x0000000000000072
+    if (m_descriptor == NULL || ret == NULL || m_descriptor->map_idexs_len == 0) return ALLOCATE_FAILURE; // Empty
+    const UINTN descriptor_size = m_descriptor->descriptor_size;
+    const UINTN map_indexs_len = m_descriptor->map_idexs_len;
+
+    for (UINTN i = m_descriptor->map_indexs_cursor; i < map_indexs_len; i++) {
+        const UINTN descriptor_index = *(m_descriptor->map_idxs + i);
+        const EFI_MEMORY_DESCRIPTOR *descriptor = (EFI_MEMORY_DESCRIPTOR *) (
+            (UINT8 *) m_descriptor->memory_map + descriptor_index * descriptor_size); // adder offset
+        const UINTN numberOfPages = descriptor->NumberOfPages;
+        // 还在当前descriptor offset 从 0 开始
+        if (m_descriptor->descriptor_page_offset < numberOfPages) {
+            *(UINT64 *) ret = descriptor->PhysicalStart + m_descriptor->descriptor_page_offset * 4096ULL;
+            // toUpdate of successful
+            m_descriptor->descriptor_page_offset++;
+            m_descriptor->map_indexs_cursor = i;
+            return SUCCESSFUL;
+        }
+        if (i == map_indexs_len - 1) {
+            m_descriptor->map_indexs_cursor = i;
+            return ALLOCATE_MAX_LIMIT;
+        }
+        m_descriptor->descriptor_page_offset = 0; // reset 0
+    }
+    return ALLOCATE_FAILURE;
+}
+
+
+// KernelMain 栈帧依然是由 EFI 提供
+// [efi_main]
+// [PrintMemoryMap]
+// [KernelMain]  <- Rsp
+
+// 因为 KernelMain 也是一个函数
+// 它需要储存到内存中 也需要页表
+// 这个页表也是 EFI提供的
+int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
+    // log
+    int status = 0;
+    char message[512];
+    unsigned int pos = 0;
+    // 因为 ExitBootServices 已被调用 所以 Allocate 并不能被调用
+    // 尽量的使用栈 或 外部传递可用空间
+    EFI_MEMORY_DESCRIPTOR *descriptors = boot_info->buffer_address;
+    const UINTN total_count = boot_info->size / boot_info->descriptor_size;
+    m_descriptor = m_descriptor_p; // 外部申请的足够大的内存 2kb
+    // init
+    m_descriptor->descriptor_size = boot_info->descriptor_size;
+    m_descriptor->memory_map = descriptors;
+    m_descriptor->descriptor_page_offset = 0;
+    m_descriptor->map_idexs_len = 0;
+    m_descriptor->map_indexs_cursor = 0;
+    for (UINTN i = 0; i < total_count; i++) {
+        const EFI_MEMORY_DESCRIPTOR *descriptor = (EFI_MEMORY_DESCRIPTOR *) (
+            (UINT8 *) descriptors + boot_info->descriptor_size * i);
+        if (descriptor->Type == 7) {
+            m_descriptor->map_idxs[m_descriptor->map_idexs_len++] = i;
+        }
+    }
+    status = AllocatePage(&PML4PhysicalStartAddress); // 4kb
+    if (status) {
+        pos = 0;
+        pos = append_ascii2string(message, pos, "Allocate PML4 Table failure!");
+        pos = append_ascii2string(message, pos, "\r\n");
+        message[pos] = 0;
+        print_string_c(message);
+        return status;
+    }
+    //  PML4PhysicalStartAddress 是一个变量 它有值 值是 PML4的物理地址
+    //  例如 -> PML4PhysicalStartAddress(变量地址) -> Value (PML4 Table的物理地址)
+    //  &PML4PhysicalStartAddress 会转换成一个指针  PML4PhysicalStartAddress_Point_Variable -> Value(PML4PhysicalStartAddress(变量地址))
+    //  (void *)PML4PhysicalStartAddress 会先做左值转换 取出 Value (PML4 Table的物理地址) 再转换成一个指针. 这是我们希望的效果
+
+    memset((void *) PML4PhysicalStartAddress, 0, 4096); // set 0
+    status = AllocatePage(&PDPTPhysicalStartAddress);
+    if (status) {
+        pos = 0;
+        pos = append_ascii2string(message, pos, "Allocate PDPT Table failure!");
+        pos = append_ascii2string(message, pos, "\r\n");
+        message[pos] = 0;
+        print_string_c(message);
+        return status;
+    }
+    memset((void *) PDPTPhysicalStartAddress, 0, 4096);
+    status = AllocatePage(&PDPhysicalStartAddress);
+    if (status) {
+        pos = 0;
+        pos = append_ascii2string(message, pos, "Allocate PD Table failure!");
+        pos = append_ascii2string(message, pos, "\r\n");
+        message[pos] = 0;
+        print_string_c(message);
+        return status;
+    }
+    memset((void *) PDPhysicalStartAddress, 0, 4096);
+    status = AllocatePage(&DPhysicalStartAddress);
+    if (status) {
+        pos = 0;
+        pos = append_ascii2string(message, pos, "Allocate D Table failure!");
+        pos = append_ascii2string(message, pos, "\r\n");
+        message[pos] = 0;
+        print_string_c(message);
+        return status;
+    }
+    memset((void *) DPhysicalStartAddress, 0, 4096);
+
+    UINTN P = 0;
+    status = AllocatePage(&P);
+    // 建立 V - P 映射 -> 0x000052B6D9ABCDEF -> P
+    // Test
+    status = VirtualAddressCreatePhysical(0x000052B6D9ABCDEF, P);
+    if (status) {
+        pos = 0;
+        pos = append_ascii2string(message,pos,"0x000052B6D9ABCDEF:");
+        pos = append_ascii2string(message, pos, "VirtualAddressCreatePhysical failure!");
+        pos = append_ascii2string(message, pos, "\r\n");
+        message[pos] = 0;
+        print_string_c(message);
+        return status;
+    }
+    UINTN physicalAddress = 0;
+    status = VirtualAddressMappingPhysical(0x000052B6D9ABCDEF, &physicalAddress);
+    if (status) {
+        pos = 0;
+        pos = append_ascii2string(message,pos,"0x000052B6D9ABCDEF:");
+        pos = append_ascii2string(message, pos, "VirtualAddressMappingPhysical failure!");
+        pos = append_ascii2string(message, pos, "\r\n");
+        message[pos] = 0;
+        print_string_c(message);
+        return status;
+    }
+    physicalAddress = 0;
+    status = VirtualAddressMappingPhysical(0x000052B6D9ABD000, &physicalAddress);
+    if (status) {
+        pos = 0;
+        pos = append_ascii2string(message,pos,"0x000052B6D9ABD000:");
+        pos = append_ascii2string(message, pos, "VirtualAddressMappingPhysical failure!");
+        pos = append_ascii2string(message, pos, "\r\n");
+        message[pos] = 0;
+        print_string_c(message);
+        return status;
+    }
+    return status;
+}
+
+
+#define EFI_SUCCESS           0ULL
+#define EFI_LOAD_ERROR        0x8000000000000001ULL
+#define EFI_INVALID_PARAMETER 0x8000000000000002ULL
+#define EFI_BUFFER_TOO_SMALL  0x8000000000000005ULL
+#define EFI_OUT_OF_RESOURCES  0x8000000000000009ULL
+
+
+// Physical Memory Layout:
+// [Reserved][BootServices][   Conventional    ][Runtime]
+//   ↓->-> [[page1][page2][page3]....](descriptor)
+// ExitBootServices
+// [Reserved][Recoverable][   Conventional    ][Runtime]
+
+EFI_STATUS PrintMemoryMap(void *image_handle,
+                          void *efi_sys_table,
+                          EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *conout,
+                          EFI_TEXT_STRING output,
+                          void *boot_info) {
+    void *boot_services = *(void **) ((UINT8 *) efi_sys_table + 0x60); // EFI_BOOT_SERVICES   *BootServices;
+    const EFI_GET_MEMORY_MAP get_memory_map = *(EFI_GET_MEMORY_MAP *) ((UINT8 *) boot_services + 0x38);
+    const EFI_FREE_POOL free_func = *(EFI_FREE_POOL *) ((UINT8 *) boot_services + 0x48);
+    if (!free_func) return EFI_LOAD_ERROR;
+    if (!get_memory_map) return 1;
+    UINTN size = 0;
+    UINTN map_key = 0;
+    UINTN descriptor_size = 0;
+    UINT32 descriptor_version = 0;
+    EFI_STATUS status = get_memory_map(&size,NULL, &map_key, &descriptor_size, &descriptor_version);
+    if (status != EFI_BUFFER_TOO_SMALL) return 1;
+    const EFI_ALLOCATE_POOL allocate_pool = *(EFI_ALLOCATE_POOL *) ((UINT8 *) boot_services + 0x40);
+    void *memory_map = NULL;
+    // EfiLoaderData -> 2
+    UINTN capacity = size + 2 * descriptor_size;
+    status = allocate_pool(2, capacity, &memory_map);
+    if (status != EFI_SUCCESS) {
+        if (memory_map) free_func(memory_map);
+        return EFI_LOAD_ERROR;
+    }
+    for (;;) {
+        status = get_memory_map(&capacity, memory_map, &map_key, &descriptor_size, &descriptor_version);
+        if (status == EFI_BUFFER_TOO_SMALL) {
+            void *new_memory_map = NULL;
+            status = allocate_pool(2, capacity, &new_memory_map);
+            if (memory_map) free_func(memory_map);
+            if (status != EFI_SUCCESS) {
+                return EFI_LOAD_ERROR;
+            }
+            memory_map = new_memory_map;
+        } else break;
+    }
+    if (!memory_map || status != EFI_SUCCESS) {
+        if (memory_map) free_func(memory_map);
+        return EFI_LOAD_ERROR;
+    }
+    if (descriptor_size < sizeof(EFI_MEMORY_DESCRIPTOR) || capacity % descriptor_size != 0) {
+        if (memory_map) free_func(memory_map);
+        return EFI_LOAD_ERROR;
+    }
+    // memory_map is array
+    EFI_MEMORY_DESCRIPTOR *memory_map_efi = memory_map;
+    const UINTN count = capacity / descriptor_size;
+    CHAR16 message[1024];
+    UINTN total_pages_count = 0;
+    UINTN pos = 0;
+    for (UINTN i = 0; i < count; i++) {
+        const EFI_MEMORY_DESCRIPTOR *descriptor = (EFI_MEMORY_DESCRIPTOR *) (
+            (UINT8 *) memory_map_efi + descriptor_size * i);
+        if (descriptor->Type == 7) {
+            total_pages_count += descriptor->NumberOfPages;
+        }
+    }
+    pos = append_ascii(message, pos, "Type Of 7:");
+    pos = append_ascii(message, pos, "\r");
+    pos = append_ascii(message, pos, "\n");
+    pos = append_ascii(message, pos, "TotalPagesCount:");
+    pos = append_hex64(message, pos, total_pages_count);
+    pos = append_ascii(message, pos, "\r");
+    pos = append_ascii(message, pos, "\n");
+    pos = append_ascii(message, pos, "TotalMemoryCapacity:");
+    pos = append_hex64(message, pos, total_pages_count * 4096);
+    pos = append_ascii(message, pos, " Bytes");
+    pos = append_ascii(message, pos, "\r");
+    pos = append_ascii(message, pos, "\n");
+    message[pos] = 0;
+    status = output(conout, message);
+    if (status != EFI_SUCCESS) return EFI_LOAD_ERROR;
+    // ExitBootServices
+    for (;;) {
+        const EXIT_BOOT_SERVICES exit_boot_services = *(EXIT_BOOT_SERVICES *) ((UINT8 *) boot_services + 0xE8);
+        if (!exit_boot_services) {
+            return EFI_LOAD_ERROR;
+        }
+        status = exit_boot_services(image_handle, map_key);
+        if (status == EFI_SUCCESS) break;
+        if (status == EFI_INVALID_PARAMETER) {
+            // try again
+            for (;;) {
+                status = get_memory_map(&capacity, memory_map, &map_key, &descriptor_size, &descriptor_version);
+                if (status == EFI_BUFFER_TOO_SMALL) {
+                    void *new_memory_map = NULL;
+                    status = allocate_pool(2, capacity, &new_memory_map);
+                    if (memory_map) free_func(memory_map);
+                    if (status != EFI_SUCCESS) {
+                        return EFI_LOAD_ERROR;
+                    }
+                    memory_map = new_memory_map;
+                } else if (status != EFI_SUCCESS) {
+                    return EFI_LOAD_ERROR;
+                } else break;
+            }
+        } else return EFI_LOAD_ERROR;
+    }
+    // set boot_info
+    BOOT_INFO *bootinfo = boot_info;
+    bootinfo->buffer_address = memory_map;
+    bootinfo->size = capacity;
+    bootinfo->map_key = map_key;
+    bootinfo->total_pages = total_pages_count;
+    bootinfo->descriptor_size = descriptor_size;
+    bootinfo->descriptor_version = descriptor_version;
+    return status;
+}

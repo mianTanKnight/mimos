@@ -1,0 +1,284 @@
+Microsoft x64 ABI 详解
+我们现在正式系统学习 Microsoft x64 ABI，而不是仅仅记住 RCX、RDX、Shadow Space 和 sub rsp, 0x28。
+
+对于当前的 mimos 操作系统工程，这一知识直接决定了 NASM、C 和 UEFI 固件之间能否正确协作。
+1. ABI 到底规定了什么？
+ABI（Application Binary Interface，应用程序二进制接口）是一套机器代码模块之间的协作规范。
+NASM
+程序员维护调用约定
+
+C
+编译器实现调用约定
+
+
+Microsoft x64 ABI
+二进制层面的协作契约
+x86-64 ISA
+机器指令的执行规则
+
+ABI 主要涉及参数传递、返回值、寄存器保存责任、栈空间布局、数据类型布局以及异常展开等内容。
+
+CPU 不负责检查程序是否遵守 ABI。即使违反 ABI，机器指令也可能正常执行，但不同模块之间的协作将失去保证。
+
+下面以我们当前使用的普通 Microsoft x64 调用约定为主，不包含 __vectorcall 等特殊调用约定。
+2. 寄存器使用规范
+这是整个 ABI 最需要熟悉的部分。
+
+参数传递
+
+返回值 / 临时寄存器
+
+被调用者保护
+
+RAX
+返回值
+
+RBX
+非易失
+
+RCX
+参数 1
+
+RDX
+参数 2
+
+RSI
+非易失
+
+RDI
+非易失
+
+RBP
+非易失
+
+RSP
+栈指针
+
+R8
+参数 3
+
+R9
+参数 4
+
+R10
+临时
+
+R11
+临时
+
+R12
+非易失
+
+R13
+非易失
+
+R14
+非易失
+
+R15
+非易失
+
+
+
+2.1 Volatile Registers（易失寄存器）
+RAX
+RCX RDX R8 R9
+R10 R11
+XMM0 ~ XMM5
+
+
+也称 Caller-saved Registers。
+
+被调用函数可以修改这些寄存器，不需要恢复其原始值。
+
+例如：
+mov r10, 100
+
+call func
+
+; 此时不能保证 r10 仍然等于 100
+
+
+如果调用者需要在函数返回后继续使用原值，就需要自行保存。
+2.2 Nonvolatile Registers（非易失寄存器）
+RBX RBP RDI RSI
+R12 R13 R14 R15
+RSP
+XMM6 ~ XMM15
+
+
+也称 Callee-saved Registers。
+
+被调用函数如果修改了这些寄存器，就必须在正常返回之前恢复原值。对于 XMM6 至 XMM15，保护的是低 128 位，不能据此认为整个 YMM 寄存器都受到保护。
+Microsoft Learn+1
+
+
+例如：
+func:
+    push rbx
+
+    mov rbx, 100
+
+    ; 使用 RBX 完成计算
+
+    pop rbx
+    ret
+
+
+这里的保存责任取决于 ABI，而不是寄存器的硬件属性。
+3. 参数传递（Parameter Passing）
+3.1 整数与指针参数
+假设 C 函数声明如下：
+uint64_t func(
+    uint64_t a,
+    uint64_t b,
+    uint64_t c,
+    uint64_t d,
+    uint64_t e,
+    uint64_t f
+);
+
+
+参数位置	传递方式
+第 1 个	RCX
+第 2 个	RDX
+第 3 个	R8
+第 4 个	R9
+第 5 个	Stack
+第 6 个	Stack
+更多参数	Stack
+
+前四个整数或指针参数通过寄存器传递，后续参数通过栈传递。
+
+对于较小的数据类型，只需要使用寄存器中与类型宽度对应的低位。
+数据类型	第一个参数所在位置
+char	CL
+short	CX
+int	ECX
+long long	RCX
+对象指针	RCX
+函数指针	RCX
+
+3.2 浮点参数
+浮点参数使用 XMM 寄存器。
+
+特别需要注意：Microsoft x64 ABI 根据参数的位置分配寄存器，而不是分别计算整数和浮点参数的数量。
+Microsoft Learn
+
+
+例如：
+void func(
+    int a,
+    double b,
+    int c,
+    float d
+);
+
+
+参数 1int a
+RCX
+
+
+参数 2double b
+XMM1
+
+
+参数 3int c
+R8
+
+
+参数 4float d
+XMM3
+
+
+
+注意 b 使用的是 XMM1，而不是 XMM0。
+
+这与 Linux 常用的 System V AMD64 ABI 存在明显区别。
+4. 返回值（Return Value）
+返回类型	返回位置
+char	AL
+short	AX
+int	EAX
+long long	RAX
+对象指针	RAX
+函数指针	RAX
+float	XMM0 低 32 位
+double	XMM0 低 64 位
+__m128	XMM0
+void	无返回值要求
+较大的结构体	调用者提供的内存空间
+
+例如：
+int sum(int a, int b) {
+    return a + b;
+}
+
+
+一种可能的 NASM 实现：
+sum:
+    mov eax, ecx
+    add eax, edx
+    ret
+
+
+当前 UEFI 工程中的 EFI_STATUS 是 64 位整数类型，所以固件函数的返回状态通过 RAX 返回。
+5. Shadow Space（影子空间）
+这是 Microsoft x64 ABI 中非常重要的设计。
+
+调用者必须为前四个寄存器参数预留 32 字节空间，即使被调用函数没有任何参数。
+sub rsp, 0x28
+call func
+add rsp, 0x28
+
+
+其中 32 字节用于 Shadow Space，另外 8 字节用于当前情况下的栈对齐。
+5.1 Shadow Space 为什么存在？
+例如：
+int func(int a, int b) {
+    int *p = &a;
+    return *p + b;
+}
+
+
+虽然 a 通过 ECX 传入，但是如果需要取得参数对象的地址，编译器可能需要将它保存到内存中。
+
+Shadow Space 就提供了可使用的栈空间。
+
+一种可能的实现：
+func:
+    mov [rsp + 0x08], ecx
+    mov [rsp + 0x10], edx
+
+    ; 现在可以通过内存访问参数
+    mov eax, [rsp + 0x08]
+    add eax, [rsp + 0x10]
+
+    ret
+
+
+编译器实际上也可能直接优化掉这些内存操作。
+
+Shadow Space 的三个关键特征：
+- 调用者负责分配。
+- 被调用者拥有使用权，不要求其中预先保存参数。
+- 调用者不能依赖其中的数据在函数调用之后保持不变。
+
+
+
+mcopy -o -i fat.img \
+    build/BOOTX64.EFI \
+    ::/EFI/BOOT/
+
+-gdb tcp:127.0.0.1:1234 \
+
+qemu-system-x86_64 \
+    -machine q35 \
+    -m 512M \
+    -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+    -drive if=pflash,format=raw,file=OVMF_VARS_4M.fd \
+    -device qemu-xhci \
+    -drive if=none,id=bootdisk,format=raw,file=fat.img \
+    -device usb-storage,drive=bootdisk,bootindex=1 \
+    -net none \
+    -S

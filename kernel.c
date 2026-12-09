@@ -178,18 +178,23 @@ int VirtualAddressMappingPhysical(const UINTN va, UINTN *pa) {
     }
     VIRTUAL_ADDRESS_PARSER vpa = {0};
     VirtualAddressParser(va, &vpa);
-    UINTN entry = PML4PhysicalStartAddress + vpa.PML4Index * TABLE_STEP;
-    if (*(UINTN *) entry & 1ULL) return VA_NO_MAPPING;
-    UINTN pdptBase = entry & ~0xFFFULL;
-    entry = *(UINTN *) pdptBase + vpa.PDPTIndex * TABLE_STEP;
-    if (*(UINTN *) entry & 1ULL) return VA_NO_MAPPING;
-    UINTN pdBase = entry & ~0xFFFULL;
-    entry = *(UINTN *) pdBase + vpa.PDIndex * TABLE_STEP;
-    if (*(UINTN *) entry & 1ULL) return VA_NO_MAPPING;
-    UINTN dBase = entry & ~0xFFFULL;
-    entry = *(UINTN *) dBase + vpa.DIndex * TABLE_STEP;
-    if (*(UINTN *) entry & 1ULL) return VA_NO_MAPPING;
-    *pa = *(UINTN *) entry + vpa.PageOffset;
+    const UINTN pdpt_address = *(UINTN *) (PML4PhysicalStartAddress + vpa.PML4Index * TABLE_STEP);
+    if ((pdpt_address & 1ULL) == 0) return VA_NO_MAPPING;
+    const UINTN pdptBase = pdpt_address & ~0xFFFULL;
+
+    const UINTN pd_address = *(UINTN *) (pdptBase + vpa.PDPTIndex * TABLE_STEP);
+    if ((pd_address & 1ULL) == 0) return VA_NO_MAPPING;
+    const UINTN pdBase = pd_address & ~0xFFFULL;
+
+    const UINTN d_address = *(UINTN *) (pdBase + vpa.PDIndex * TABLE_STEP);
+    if ((d_address & 1ULL) == 0) return VA_NO_MAPPING;
+    const UINTN dBase = d_address & ~0xFFFULL;
+
+    UINTN p = *(UINTN *) (dBase + vpa.DIndex * TABLE_STEP);
+    if ((p & 1ULL) == 0) return VA_NO_MAPPING;
+    p = d_address & ~0xFFFULL;
+    *pa = p + vpa.PageOffset;
+
     return SUCCESSFUL;
 }
 
@@ -203,7 +208,7 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
     *(UINTN *) (PML4PhysicalStartAddress + vpa.PML4Index * TABLE_STEP) = PDPTPhysicalStartAddress | PERMISSION_MASK_RW;
     *(UINTN *) (PDPTPhysicalStartAddress + vpa.PDPTIndex * TABLE_STEP) = PDPhysicalStartAddress | PERMISSION_MASK_RW;
     *(UINTN *) (PDPhysicalStartAddress + vpa.PDIndex * TABLE_STEP) = DPhysicalStartAddress | PERMISSION_MASK_RW;
-    *(UINTN *) (DPhysicalStartAddress + vpa.DIndex * TABLE_STEP) = pa;
+    *(UINTN *) (DPhysicalStartAddress + vpa.DIndex * TABLE_STEP) = pa | PERMISSION_MASK_RW;
     return SUCCESSFUL;
 }
 
@@ -329,6 +334,14 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
 
     UINTN P = 0;
     status = AllocatePage(&P);
+    if (status) {
+        pos = 0;
+        pos = append_ascii2string(message, pos, "AllocatePage failure!");
+        pos = append_ascii2string(message, pos, "\r\n");
+        message[pos] = 0;
+        print_string_c(message);
+        return status;
+    }
     // 建立 V - P 映射 -> 0x000052B6D9ABCDEF -> P
     // Test
     status = VirtualAddressCreatePhysical(0x000052B6D9ABCDEF, P);

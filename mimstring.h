@@ -20,9 +20,10 @@ extern void *memcpy(void *dest, const void *src, unsigned long long n) {
     while (n--) *d++ = *s++;
     return dest;
 }
+
 extern void *memset(void *dest, int value, UINTN count) {
     unsigned char *p = dest;
-    unsigned char byte = (unsigned char)value;
+    unsigned char byte = (unsigned char) value;
     while (count > 0) {
         *p++ = byte;
         --count;
@@ -72,7 +73,6 @@ static UINTN append_ascii2string(
 //     return 18;
 // }
 
-
 static UINTN append_hex642string(
     char *dst,
     UINTN pos,
@@ -91,7 +91,6 @@ static UINTN append_hex642string(
     }
     return pos;
 }
-
 
 
 static UINTN append_hex64(
@@ -114,6 +113,15 @@ static UINTN append_hex64(
     }
 
     return pos;
+}
+
+
+static void print_hex64_string(const UINT64 value) {
+    char message[65];
+    UINTN pos = 0;
+    pos = append_hex642string(message, pos, value);
+    message[pos] = 0;
+    print_string_c(message);
 }
 
 

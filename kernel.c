@@ -252,7 +252,8 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
             return status;
         }
         memset((void *) pdpt_new_address, 0, PAGE_SIZE);
-        *(UINTN *) (PML4PhysicalStartAddressRootTable + vpa.PML4Index * TABLE_STEP) = pdpt_new_address | PERMISSION_MASK_RW;
+        *(UINTN *) (PML4PhysicalStartAddressRootTable + vpa.PML4Index * TABLE_STEP) =
+                pdpt_new_address | PERMISSION_MASK_RW;
         // update
         pdpt_base = pdpt_new_address;
     }
@@ -295,6 +296,24 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
 }
 
 
+int MappingKernelStack(const UINTN kernel_stack_bottom, const UINTN kernel_stack_top) {
+    int status = 0;
+    UINTN bottom_page_start = kernel_stack_bottom & ~(PAGE_SIZE - 1ULL);
+    while (bottom_page_start < kernel_stack_top) {
+        status = VirtualAddressCreatePhysical(bottom_page_start, bottom_page_start);
+        print_hex64_string(bottom_page_start);
+        print_string_c("\r\n");
+        if (status) {
+            print_string_c(
+                "ERROR: kernel_stack_bottom mapping kernel_stack_top Of VirtualAddressCreatePhysical failure! \r\n");
+            return status;
+        }
+        bottom_page_start += PAGE_SIZE;
+    }
+    return status;
+}
+
+
 // KernelMain 栈帧依然是由 EFI 提供
 // [efi_main]
 // [PrintMemoryMap]
@@ -303,7 +322,8 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
 // 因为 KernelMain 也是一个函数
 // 它需要储存到内存中 也需要页表
 // 这个页表也是 EFI提供的
-int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
+int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p, const UINTN kernel_stack_bottom,
+               const UINTN kernel_stack_top) {
     int status = 0;
     // 因为 ExitBootServices 已被调用 所以 Allocate 并不能被调用
     // 尽量的使用栈 或 外部传递可用空间
@@ -325,7 +345,7 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     }
     status = AllocatePage(&PML4PhysicalStartAddressRootTable); // 4kb
     if (status) {
-        print_string_c("Allocate PML4 Table failure!\r\n");
+        print_string_c("ERROR: Allocate PML4 Table failure!\r\n");
         return status;
     }
     //  PML4PhysicalStartAddress 是一个变量 它有值 值是 PML4的物理地址
@@ -334,58 +354,21 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     //  (void *)PML4PhysicalStartAddress 会先做左值转换 取出 Value (PML4 Table的物理地址) 再转换成一个指针. 这是我们希望的效果
     memset((void *) PML4PhysicalStartAddressRootTable, 0, PAGE_SIZE); // set 0
 
-    // UINTN P = 0;
-    // status = AllocatePage(&P);
-    // if (status) {
-    //     print_string_c("AllocatePage failure! \r\n");
-    //     return status;
-    // }
-    // print_string_c("P:");
-    // print_hex64_string(P);
-    // print_string_c("\r\n");
-    //
-    // UINTN Q = 0;
-    // status = AllocatePage(&Q);
-    // if (status) {
-    //     print_string_c("AllocatePage failure! \r\n");
-    //     return status;
-    // }
-    // print_string_c("Q:");
-    // print_hex64_string(Q);
-    // print_string_c("\r\n");
-    //
-    // status = VirtualAddressCreatePhysical(0x000052B6D9ABC000, P);
-    // if (status) {
-    //     print_string_c("0x000052B6D9ABC000:VirtualAddressCreatePhysical failure! \r\n");
-    //     return status;
-    // }
-    //
-    // status = VirtualAddressCreatePhysical(0x000052B6D9CBC000, Q);
-    // if (status) {
-    //     print_string_c("0x000052B6D9CBC000:VirtualAddressCreatePhysical failure! \r\n");
-    //     return status;
-    // }
-    //
-    // UINTN physicalAddress = 0;
-    // status = VirtualAddressMappingPhysical(0x000052B6D9ABC000, &physicalAddress);
-    // if (status) {
-    //     print_string_c("0x000052B6D9ABC000:VirtualAddressMappingPhysical failure!\r\n");
-    //     return status;
-    // }
-    // print_string_c("0x000052B6D9ABC000 Mapping:");
-    // print_hex64_string(physicalAddress);
-    // print_string_c("\r\n");
-    //
-    //
-    // physicalAddress = 0;
-    // status = VirtualAddressMappingPhysical(0x000052B6D9CBC000, &physicalAddress);
-    // if (status) {
-    //     print_string_c("0x000052B6D9CBC000:VirtualAddressMappingPhysical failure!\r\n");
-    //     return status;
-    // }
-    // print_string_c("0x000052B6D9CBC000 Mapping:");
-    // print_hex64_string(physicalAddress);
-    // print_string_c("\r\n");
+
+    print_string_c("INFO: kernel_stack_bottom:");
+    print_hex64_string(kernel_stack_bottom);
+    print_string_c("\r\n");
+    print_string_c("INFO: kernel_stack_top:");
+    print_hex64_string(kernel_stack_top);
+    print_string_c("\r\n");
+    const UINTN status_stack_val_address = (UINTN) &status;
+    print_string_c("INFO: stack_val_status:");
+    print_hex64_string(status_stack_val_address);
+    print_string_c("\r\n");
+    if (kernel_stack_bottom <= status_stack_val_address && status_stack_val_address < kernel_stack_top) {
+        print_string_c("INFO: stack_val_status in stack memory!");
+    }
+    MappingKernelStack(kernel_stack_bottom, kernel_stack_top);
 
     return status;
 }

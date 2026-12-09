@@ -100,8 +100,12 @@ efi_main:
 
    lea r12, [rel + boot_info]
    lea r13, [rel + m_descriptor]
+   lea r14, [rel + kernel_stack_bottom]
+   lea r15, [rel + kernel_stack_top]
    mov rcx, r12   ; set boot_info to param1
    mov rdx, r13
+   mov r8, r14
+   mov r9, r15
    sub rsp, 0x20  ; shadow space 32
    call KernelMain
    add rsp, 0x20

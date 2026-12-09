@@ -7,7 +7,7 @@
 
 
 #define SUCCESSFUL 0
-#define  PAGE_SIZE 4096ULL
+#define PAGE_SIZE 4096ULL
 //  Microsoft x64 ABI
 typedef unsigned long long EFI_STATUS;
 

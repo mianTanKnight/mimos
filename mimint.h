@@ -22,4 +22,5 @@ typedef INT64 INTN;
 typedef unsigned short CHAR16;
 
 
+
 #endif //MIMOS_MIMINT_H

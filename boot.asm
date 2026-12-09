@@ -106,7 +106,6 @@ efi_main:
    call KernelMain
    add rsp, 0x20
 
-; 不能再返回 UEFI
 .kernel_halt:
     cli
     hlt

@@ -5,6 +5,9 @@
 #include "mimint.h"
 #include "mimstring.h"
 
+
+#define SUCCESSFUL 0
+#define  PAGE_SIZE 4096ULL
 //  Microsoft x64 ABI
 typedef unsigned long long EFI_STATUS;
 
@@ -56,7 +59,6 @@ typedef EFI_STATUS (*EFI_TEXT_STRING)(
 //     EFI_CONFIGURATION_TABLE           *ConfigurationTable;
 //
 // } EFI_SYSTEM_TABLE;
-
 typedef UINT64 EFI_PHYSICAL_ADDRESS;
 typedef UINT64 EFI_VIRTUAL_ADDRESS;
 
@@ -112,107 +114,7 @@ typedef struct {
     UINTN map_idxs[];
 } M_DESCRIPTOR_;
 
-//------------------------Virtual address Mapping----------------------------//
-// problem 1 : How many Virtual Address ?
-// 以48位虚拟地址为例, 低 12 为 offset (页内)
-// 那么存在 2^{36}(total count) * 8 byte(size) = 512 GiB
-// 如果我们使用 512Gb 的内存数组大小 可以储存所有可能的虚拟地址(单位是 page)
-// index(Virtual address) -> value(Physical address) -> 时间复杂度是: O1
-// 这种内存消耗是不可实现的
-
-// solving ideas:
-// 因为 total count 是 2^{36}
-// 那么 page -> 4096 -> 8 * 512
-// 也就是说 4 个 page 的笛卡尔组合是 512^{4} * 8 = 2^{36}  * 8= 512 GiB
-// 我们需要把 Virtual Address 拆成 4个 index (组合唯一)
-
-// Like :
-//  V -> [table A](A index) -> [table B](B index) -> [table C](C index) -> [table D](D index) -> P
-// 位范围	63–48	47–39	38–30	29–21    20–12	  11–0
-// 位数	   16 位	 9b	    9b      9b	     9b	      12b
-// 含义	  重复第47位    Aindex  Bindex  Cindex  Dindex	  PageOffset
-// 9b = 9bit = 2^{9}
-
-//--------------------------------------------------------------------------//
-#define SUCCESSFUL 0
-#define TABLE_STEP 8
-#define PERMISSION_MASK_RW  0x0000000000000003ULL
 static M_DESCRIPTOR_ *m_descriptor = NULL;
-
-static UINTN PML4PhysicalStartAddress = 0;
-static UINTN PDPTPhysicalStartAddress = 0;
-static UINTN PDPhysicalStartAddress = 0;
-static UINTN DPhysicalStartAddress = 0;
-
-typedef struct {
-    unsigned int PML4Index;
-    unsigned int PDPTIndex;
-    unsigned int PDIndex;
-    unsigned int DIndex;
-    unsigned int PageOffset;
-} VIRTUAL_ADDRESS_PARSER;
-
-
-int VirtualAddressParser(const UINTN va, VIRTUAL_ADDRESS_PARSER *vap) {
-    //  V -> [table A](A index) -> [table B](B index) -> [table C](C index) -> [table D](D index) -> P
-    // 位范围	63–48	47–39	38–30	29–21    20–12	  11–0
-    // 位数	   16 位	 9b	    9b      9b	     9b	      12b
-    // 含义	  重复第47位  Aindex  Bindex  Cindex  Dindex	  PageOffset
-    if (vap == NULL) return 1;
-    vap->PML4Index = va >> 39 & 0x00000000000001FFULL;
-    vap->PDPTIndex = va >> 30 & 0x00000000000001FFULL;
-    vap->PDIndex = va >> 21 & 0x00000000000001FFULL;
-    vap->DIndex = va >> 12 & 0x00000000000001FFULL;
-    vap->PageOffset = va & 0x0000000000000FFFULL;
-    return 0;
-}
-
-
-#define VA_NO_MAPPING 1
-#define VA_NO_MAPPING_TABLE 2
-
-int VirtualAddressMappingPhysical(const UINTN va, UINTN *pa) {
-    if (PML4PhysicalStartAddress == 0 || PDPTPhysicalStartAddress == 0 || PDPhysicalStartAddress == 0 ||
-        DPhysicalStartAddress == 0) {
-        return VA_NO_MAPPING_TABLE;
-    }
-    VIRTUAL_ADDRESS_PARSER vpa = {0};
-    VirtualAddressParser(va, &vpa);
-    const UINTN pdpt_address = *(UINTN *) (PML4PhysicalStartAddress + vpa.PML4Index * TABLE_STEP);
-    if ((pdpt_address & 1ULL) == 0) return VA_NO_MAPPING;
-    const UINTN pdptBase = pdpt_address & ~0xFFFULL;
-
-    const UINTN pd_address = *(UINTN *) (pdptBase + vpa.PDPTIndex * TABLE_STEP);
-    if ((pd_address & 1ULL) == 0) return VA_NO_MAPPING;
-    const UINTN pdBase = pd_address & ~0xFFFULL;
-
-    const UINTN d_address = *(UINTN *) (pdBase + vpa.PDIndex * TABLE_STEP);
-    if ((d_address & 1ULL) == 0) return VA_NO_MAPPING;
-    const UINTN dBase = d_address & ~0xFFFULL;
-
-    UINTN p = *(UINTN *) (dBase + vpa.DIndex * TABLE_STEP);
-    if ((p & 1ULL) == 0) return VA_NO_MAPPING;
-    p = d_address & ~0xFFFULL;
-    *pa = p + vpa.PageOffset;
-
-    return SUCCESSFUL;
-}
-
-int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
-    if (PML4PhysicalStartAddress == 0 || PDPTPhysicalStartAddress == 0 || PDPhysicalStartAddress == 0 ||
-        DPhysicalStartAddress == 0) {
-        return VA_NO_MAPPING_TABLE;
-    }
-    VIRTUAL_ADDRESS_PARSER vpa = {0};
-    VirtualAddressParser(va, &vpa);
-    *(UINTN *) (PML4PhysicalStartAddress + vpa.PML4Index * TABLE_STEP) = PDPTPhysicalStartAddress | PERMISSION_MASK_RW;
-    *(UINTN *) (PDPTPhysicalStartAddress + vpa.PDPTIndex * TABLE_STEP) = PDPhysicalStartAddress | PERMISSION_MASK_RW;
-    *(UINTN *) (PDPhysicalStartAddress + vpa.PDIndex * TABLE_STEP) = DPhysicalStartAddress | PERMISSION_MASK_RW;
-    *(UINTN *) (DPhysicalStartAddress + vpa.DIndex * TABLE_STEP) = pa | PERMISSION_MASK_RW;
-    return SUCCESSFUL;
-}
-
-
 #define ALLOCATE_FAILURE 1
 #define ALLOCATE_MAX_LIMIT 2
 
@@ -239,7 +141,7 @@ int AllocatePage(void *ret) {
         const UINTN numberOfPages = descriptor->NumberOfPages;
         // 还在当前descriptor offset 从 0 开始
         if (m_descriptor->descriptor_page_offset < numberOfPages) {
-            *(UINT64 *) ret = descriptor->PhysicalStart + m_descriptor->descriptor_page_offset * 4096ULL;
+            *(UINT64 *) ret = descriptor->PhysicalStart + m_descriptor->descriptor_page_offset * PAGE_SIZE;
             // toUpdate of successful
             m_descriptor->descriptor_page_offset++;
             m_descriptor->map_indexs_cursor = i;
@@ -255,6 +157,144 @@ int AllocatePage(void *ret) {
 }
 
 
+//------------------------Virtual address Mapping----------------------------//
+// problem 1 : How many Virtual Address ?
+// 以48位虚拟地址为例, 低 12 为 offset (页内)
+// 那么存在 2^{36}(total count) * 8 byte(size) = 512 GiB
+// 如果我们使用 512Gb 的内存数组大小 可以储存所有可能的虚拟地址(单位是 page)
+// index(Virtual address) -> value(Physical address) -> 时间复杂度是: O1
+// 这种内存消耗是不可实现的
+
+// solving ideas:
+// 因为 total count 是 2^{36}
+// 那么 page -> 4096 -> 8 * 512
+// 也就是说 4 个 page 的笛卡尔组合是 512^{4} * 8 = 2^{36}  * 8= 512 GiB
+// 我们需要把 Virtual Address 拆成 4个 index (组合唯一)
+
+// Like :
+//  V -> [table A](A index) -> [table B](B index) -> [table C](C index) -> [table D](D index) -> P
+// 位范围	63–48	47–39	38–30	29–21    20–12	  11–0
+// 位数	   16 位	 9b	    9b      9b	     9b	      12b
+// 含义	  重复第47位    Aindex  Bindex  Cindex  Dindex	  PageOffset
+// 9b = 9bit = 2^{9}
+
+//--------------------------------------------------------------------------//
+#define TABLE_STEP 8
+#define PERMISSION_MASK_RW  0x0000000000000003ULL
+
+static UINTN PML4PhysicalStartAddressRootTable = 0;
+
+typedef struct {
+    unsigned int PML4Index;
+    unsigned int PDPTIndex;
+    unsigned int PDIndex;
+    unsigned int DIndex;
+    unsigned int PageOffset;
+} VIRTUAL_ADDRESS_PARSER;
+
+
+int VirtualAddressParser(const UINTN va, VIRTUAL_ADDRESS_PARSER *vap) {
+    //  V -> [table A](A index) -> [table B](B index) -> [table C](C index) -> [table D](D index) -> P
+    // 位范围	63–48	47–39	38–30	29–21    20–12	  11–0
+    // 位数	   16 位	 9b	    9b      9b	     9b	      12b
+    // 含义	  重复第47位  Aindex  Bindex  Cindex  Dindex	  PageOffset
+    if (vap == NULL) return 1;
+    vap->PML4Index = va >> 39 & 0x00000000000001FFULL;
+    vap->PDPTIndex = va >> 30 & 0x00000000000001FFULL;
+    vap->PDIndex = va >> 21 & 0x00000000000001FFULL;
+    vap->DIndex = va >> 12 & 0x00000000000001FFULL;
+    vap->PageOffset = va & 0x0000000000000FFFULL;
+    return 0;
+}
+
+
+#define VA_NO_MAPPING 1
+#define VA_NO_MAPPING_ROOT_TABLE 2
+
+int VirtualAddressMappingPhysical(const UINTN va, UINTN *pa) {
+    if (!PML4PhysicalStartAddressRootTable)
+        return VA_NO_MAPPING_ROOT_TABLE;
+    VIRTUAL_ADDRESS_PARSER vpa = {0};
+    VirtualAddressParser(va, &vpa);
+    const UINTN pdpt_address = *(UINTN *) (PML4PhysicalStartAddressRootTable + vpa.PML4Index * TABLE_STEP);
+    if ((pdpt_address & 1ULL) == 0) return VA_NO_MAPPING;
+    const UINTN pdptBase = pdpt_address & ~0xFFFULL;
+
+    const UINTN pd_address = *(UINTN *) (pdptBase + vpa.PDPTIndex * TABLE_STEP);
+    if ((pd_address & 1ULL) == 0) return VA_NO_MAPPING;
+    const UINTN pdBase = pd_address & ~0xFFFULL;
+
+    const UINTN d_address = *(UINTN *) (pdBase + vpa.PDIndex * TABLE_STEP);
+    if ((d_address & 1ULL) == 0) return VA_NO_MAPPING;
+    const UINTN dBase = d_address & ~0xFFFULL;
+
+    UINTN p = *(UINTN *) (dBase + vpa.DIndex * TABLE_STEP);
+    if ((p & 1ULL) == 0) return VA_NO_MAPPING;
+    p = p & ~0xFFFULL;
+    *pa = p + vpa.PageOffset;
+    return SUCCESSFUL;
+}
+
+int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
+    if (!PML4PhysicalStartAddressRootTable) return VA_NO_MAPPING_ROOT_TABLE;
+    VIRTUAL_ADDRESS_PARSER vpa = {0};
+    VirtualAddressParser(va, &vpa);
+    int status = SUCCESSFUL;
+
+    UINTN pdpt_entry = *(UINTN *) (PML4PhysicalStartAddressRootTable + vpa.PML4Index * TABLE_STEP);
+    UINTN pdpt_base = pdpt_entry & ~0xFFFULL;
+    if ((pdpt_entry & 1ULL) == 0) {
+        UINTN pdpt_new_address = 0;
+        // create new table
+        status = AllocatePage(&pdpt_new_address);
+        if (status) {
+            print_string_c("PDPT Create Table Of AllocatePage failure!");
+            return status;
+        }
+        memset((void *) pdpt_new_address, 0, PAGE_SIZE);
+        *(UINTN *) (PML4PhysicalStartAddressRootTable + vpa.PML4Index * TABLE_STEP) = pdpt_new_address | PERMISSION_MASK_RW;
+        // update
+        pdpt_base = pdpt_new_address;
+    }
+
+    UINTN pd_entry = *(UINTN *) (pdpt_base + vpa.PDPTIndex * TABLE_STEP);
+    UINTN pd_base = pd_entry & ~0xFFFULL;
+    if ((pd_entry & 1ULL) == 0) {
+        UINTN pd_new_address = 0;
+        // create new table
+        status = AllocatePage(&pd_new_address);
+        if (status) {
+            print_string_c("PD Create Table Of AllocatePage failure!");
+            return status;
+        }
+        memset((void *) pd_new_address, 0, PAGE_SIZE);
+        *(UINTN *) (pdpt_base + vpa.PDPTIndex * TABLE_STEP) = pd_new_address | PERMISSION_MASK_RW;
+        // update
+        pd_base = pd_new_address;
+    }
+
+    UINTN d_entry = *(UINTN *) (pd_base + vpa.PDIndex * TABLE_STEP);
+    UINTN d_base = d_entry & ~0xFFFULL;
+    if ((d_entry & 1ULL) == 0) {
+        UINTN d_new_address = 0;
+        // create new table
+        status = AllocatePage(&d_new_address);
+        if (status) {
+            print_string_c("D Create Table Of AllocatePage failure!");
+            return status;
+        }
+        memset((void *) d_new_address, 0, PAGE_SIZE);
+        *(UINTN *) (pd_base + vpa.PDIndex * TABLE_STEP) = d_new_address | PERMISSION_MASK_RW;
+        // update
+        d_base = d_new_address;
+    }
+
+    *(UINTN *) (d_base + vpa.DIndex * TABLE_STEP) = pa | PERMISSION_MASK_RW;
+
+    return status;
+}
+
+
 // KernelMain 栈帧依然是由 EFI 提供
 // [efi_main]
 // [PrintMemoryMap]
@@ -264,7 +304,6 @@ int AllocatePage(void *ret) {
 // 它需要储存到内存中 也需要页表
 // 这个页表也是 EFI提供的
 int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
-    // log
     int status = 0;
     // 因为 ExitBootServices 已被调用 所以 Allocate 并不能被调用
     // 尽量的使用栈 或 外部传递可用空间
@@ -284,7 +323,7 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
             m_descriptor->map_idxs[m_descriptor->map_idexs_len++] = i;
         }
     }
-    status = AllocatePage(&PML4PhysicalStartAddress); // 4kb
+    status = AllocatePage(&PML4PhysicalStartAddressRootTable); // 4kb
     if (status) {
         print_string_c("Allocate PML4 Table failure!\r\n");
         return status;
@@ -293,52 +332,61 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     //  例如 -> PML4PhysicalStartAddress(变量地址) -> Value (PML4 Table的物理地址)
     //  &PML4PhysicalStartAddress 会转换成一个指针  PML4PhysicalStartAddress_Point_Variable -> Value(PML4PhysicalStartAddress(变量地址))
     //  (void *)PML4PhysicalStartAddress 会先做左值转换 取出 Value (PML4 Table的物理地址) 再转换成一个指针. 这是我们希望的效果
+    memset((void *) PML4PhysicalStartAddressRootTable, 0, PAGE_SIZE); // set 0
 
-    memset((void *) PML4PhysicalStartAddress, 0, 4096); // set 0
-    status = AllocatePage(&PDPTPhysicalStartAddress);
-    if (status) {
-        print_string_c("Allocate PDPT Table failure!\r\n");
-        return status;
-    }
-    memset((void *) PDPTPhysicalStartAddress, 0, 4096);
-    status = AllocatePage(&PDPhysicalStartAddress);
-    if (status) {
-        print_string_c("Allocate PD Table failure! \r\n");
-        return status;
-    }
-    memset((void *) PDPhysicalStartAddress, 0, 4096);
-    status = AllocatePage(&DPhysicalStartAddress);
-    if (status) {
-        print_string_c("Allocate D Table failure! \r\n");
-        return status;
-    }
-    memset((void *) DPhysicalStartAddress, 0, 4096);
+    // UINTN P = 0;
+    // status = AllocatePage(&P);
+    // if (status) {
+    //     print_string_c("AllocatePage failure! \r\n");
+    //     return status;
+    // }
+    // print_string_c("P:");
+    // print_hex64_string(P);
+    // print_string_c("\r\n");
+    //
+    // UINTN Q = 0;
+    // status = AllocatePage(&Q);
+    // if (status) {
+    //     print_string_c("AllocatePage failure! \r\n");
+    //     return status;
+    // }
+    // print_string_c("Q:");
+    // print_hex64_string(Q);
+    // print_string_c("\r\n");
+    //
+    // status = VirtualAddressCreatePhysical(0x000052B6D9ABC000, P);
+    // if (status) {
+    //     print_string_c("0x000052B6D9ABC000:VirtualAddressCreatePhysical failure! \r\n");
+    //     return status;
+    // }
+    //
+    // status = VirtualAddressCreatePhysical(0x000052B6D9CBC000, Q);
+    // if (status) {
+    //     print_string_c("0x000052B6D9CBC000:VirtualAddressCreatePhysical failure! \r\n");
+    //     return status;
+    // }
+    //
+    // UINTN physicalAddress = 0;
+    // status = VirtualAddressMappingPhysical(0x000052B6D9ABC000, &physicalAddress);
+    // if (status) {
+    //     print_string_c("0x000052B6D9ABC000:VirtualAddressMappingPhysical failure!\r\n");
+    //     return status;
+    // }
+    // print_string_c("0x000052B6D9ABC000 Mapping:");
+    // print_hex64_string(physicalAddress);
+    // print_string_c("\r\n");
+    //
+    //
+    // physicalAddress = 0;
+    // status = VirtualAddressMappingPhysical(0x000052B6D9CBC000, &physicalAddress);
+    // if (status) {
+    //     print_string_c("0x000052B6D9CBC000:VirtualAddressMappingPhysical failure!\r\n");
+    //     return status;
+    // }
+    // print_string_c("0x000052B6D9CBC000 Mapping:");
+    // print_hex64_string(physicalAddress);
+    // print_string_c("\r\n");
 
-    UINTN P = 0;
-    status = AllocatePage(&P);
-    if (status) {
-        print_string_c("AllocatePage failure! \r\n");
-        return status;
-    }
-    // 建立 V - P 映射 -> 0x000052B6D9ABCDEF -> P
-    // Test
-    status = VirtualAddressCreatePhysical(0x000052B6D9ABCDEF, P);
-    if (status) {
-        print_string_c("0x000052B6D9ABCDEF:VirtualAddressCreatePhysical failure! \r\n");
-        return status;
-    }
-    UINTN physicalAddress = 0;
-    status = VirtualAddressMappingPhysical(0x000052B6D9ABCDEF, &physicalAddress);
-    if (status) {
-        print_string_c("0x000052B6D9ABCDEF:VirtualAddressMappingPhysical failure!\r\n");
-        return status;
-    }
-    physicalAddress = 0;
-    status = VirtualAddressMappingPhysical(0x000052B6D9ABD000, &physicalAddress);
-    if (status) {
-        print_string_c("0x000052B6D9ABD000:VirtualAddressMappingPhysical failure!\r\n");
-        return status;
-    }
     return status;
 }
 
@@ -422,7 +470,7 @@ EFI_STATUS PrintMemoryMap(void *image_handle,
     pos = append_ascii(message, pos, "\r");
     pos = append_ascii(message, pos, "\n");
     pos = append_ascii(message, pos, "TotalMemoryCapacity:");
-    pos = append_hex64(message, pos, total_pages_count * 4096);
+    pos = append_hex64(message, pos, total_pages_count * PAGE_SIZE);
     pos = append_ascii(message, pos, " Bytes");
     pos = append_ascii(message, pos, "\r");
     pos = append_ascii(message, pos, "\n");

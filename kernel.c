@@ -266,8 +266,6 @@ int AllocatePage(void *ret) {
 int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     // log
     int status = 0;
-    char message[512];
-    unsigned int pos = 0;
     // 因为 ExitBootServices 已被调用 所以 Allocate 并不能被调用
     // 尽量的使用栈 或 外部传递可用空间
     EFI_MEMORY_DESCRIPTOR *descriptors = boot_info->buffer_address;
@@ -288,11 +286,7 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     }
     status = AllocatePage(&PML4PhysicalStartAddress); // 4kb
     if (status) {
-        pos = 0;
-        pos = append_ascii2string(message, pos, "Allocate PML4 Table failure!");
-        pos = append_ascii2string(message, pos, "\r\n");
-        message[pos] = 0;
-        print_string_c(message);
+        print_string_c("Allocate PML4 Table failure!\r\n");
         return status;
     }
     //  PML4PhysicalStartAddress 是一个变量 它有值 值是 PML4的物理地址
@@ -303,31 +297,19 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     memset((void *) PML4PhysicalStartAddress, 0, 4096); // set 0
     status = AllocatePage(&PDPTPhysicalStartAddress);
     if (status) {
-        pos = 0;
-        pos = append_ascii2string(message, pos, "Allocate PDPT Table failure!");
-        pos = append_ascii2string(message, pos, "\r\n");
-        message[pos] = 0;
-        print_string_c(message);
+        print_string_c("Allocate PDPT Table failure!\r\n");
         return status;
     }
     memset((void *) PDPTPhysicalStartAddress, 0, 4096);
     status = AllocatePage(&PDPhysicalStartAddress);
     if (status) {
-        pos = 0;
-        pos = append_ascii2string(message, pos, "Allocate PD Table failure!");
-        pos = append_ascii2string(message, pos, "\r\n");
-        message[pos] = 0;
-        print_string_c(message);
+        print_string_c("Allocate PD Table failure! \r\n");
         return status;
     }
     memset((void *) PDPhysicalStartAddress, 0, 4096);
     status = AllocatePage(&DPhysicalStartAddress);
     if (status) {
-        pos = 0;
-        pos = append_ascii2string(message, pos, "Allocate D Table failure!");
-        pos = append_ascii2string(message, pos, "\r\n");
-        message[pos] = 0;
-        print_string_c(message);
+        print_string_c("Allocate D Table failure! \r\n");
         return status;
     }
     memset((void *) DPhysicalStartAddress, 0, 4096);
@@ -335,45 +317,26 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     UINTN P = 0;
     status = AllocatePage(&P);
     if (status) {
-        pos = 0;
-        pos = append_ascii2string(message, pos, "AllocatePage failure!");
-        pos = append_ascii2string(message, pos, "\r\n");
-        message[pos] = 0;
-        print_string_c(message);
+        print_string_c("AllocatePage failure! \r\n");
         return status;
     }
     // 建立 V - P 映射 -> 0x000052B6D9ABCDEF -> P
     // Test
     status = VirtualAddressCreatePhysical(0x000052B6D9ABCDEF, P);
     if (status) {
-        pos = 0;
-        pos = append_ascii2string(message, pos, "0x000052B6D9ABCDEF:");
-        pos = append_ascii2string(message, pos, "VirtualAddressCreatePhysical failure!");
-        pos = append_ascii2string(message, pos, "\r\n");
-        message[pos] = 0;
-        print_string_c(message);
+        print_string_c("0x000052B6D9ABCDEF:VirtualAddressCreatePhysical failure! \r\n");
         return status;
     }
     UINTN physicalAddress = 0;
     status = VirtualAddressMappingPhysical(0x000052B6D9ABCDEF, &physicalAddress);
     if (status) {
-        pos = 0;
-        pos = append_ascii2string(message, pos, "0x000052B6D9ABCDEF:");
-        pos = append_ascii2string(message, pos, "VirtualAddressMappingPhysical failure!");
-        pos = append_ascii2string(message, pos, "\r\n");
-        message[pos] = 0;
-        print_string_c(message);
+        print_string_c("0x000052B6D9ABCDEF:VirtualAddressMappingPhysical failure!\r\n");
         return status;
     }
     physicalAddress = 0;
     status = VirtualAddressMappingPhysical(0x000052B6D9ABD000, &physicalAddress);
     if (status) {
-        pos = 0;
-        pos = append_ascii2string(message, pos, "0x000052B6D9ABD000:");
-        pos = append_ascii2string(message, pos, "VirtualAddressMappingPhysical failure!");
-        pos = append_ascii2string(message, pos, "\r\n");
-        message[pos] = 0;
-        print_string_c(message);
+        print_string_c("0x000052B6D9ABD000:VirtualAddressMappingPhysical failure!\r\n");
         return status;
     }
     return status;

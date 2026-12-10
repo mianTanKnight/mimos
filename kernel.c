@@ -7,7 +7,7 @@
 
 
 #define SUCCESSFUL 0
-#define ERROR 1;
+#define ERROR 1
 #define PAGE_SIZE 4096ULL
 //  Microsoft x64 ABI
 typedef unsigned long long EFI_STATUS;
@@ -239,6 +239,15 @@ int VirtualAddressMappingPhysical(const UINTN va, UINTN *pa) {
     return SUCCESSFUL;
 }
 
+
+// VirtualAddressCreatePhysical 是一个递归函数(或者说是递归思想)
+// 例如-> 0x1000 -> 0x1000
+// PML4[0](储存着 PDPT[0] 地址 0x2000) -> PDPT[0](储存着 PD[0] 地址 0x3000) -> PD[0](储存着 D[0] 地址 0x4000) -> D[1]
+// 那么 0x2000 是不是也是一个未映射的地址 ?
+// 是的
+// 0x2000 也需要 VirtualAddressCreatePhysical
+// 这就是典型的 VirtualAddressCreatePhysical 内部实现中 也存在条件情况 调用自身(VirtualAddressCreatePhysical)
+
 int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
     if (!PML4PhysicalStartAddressRootTable) return VA_NO_MAPPING_ROOT_TABLE;
     VIRTUAL_ADDRESS_PARSER vpa = {0};
@@ -258,6 +267,7 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
         memset((void *) pdpt_new_address, 0, PAGE_SIZE);
         *(UINTN *) (PML4PhysicalStartAddressRootTable + vpa.PML4Index * TABLE_STEP) =
                 pdpt_new_address | PERMISSION_MASK_RW;
+        VirtualAddressCreatePhysical(pdpt_new_address, pdpt_new_address);
         // update
         pdpt_base = pdpt_new_address;
     }
@@ -274,6 +284,7 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
         }
         memset((void *) pd_new_address, 0, PAGE_SIZE);
         *(UINTN *) (pdpt_base + vpa.PDPTIndex * TABLE_STEP) = pd_new_address | PERMISSION_MASK_RW;
+        VirtualAddressCreatePhysical(pd_new_address, pd_new_address);
         // update
         pd_base = pd_new_address;
     }
@@ -290,6 +301,7 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
         }
         memset((void *) d_new_address, 0, PAGE_SIZE);
         *(UINTN *) (pd_base + vpa.PDIndex * TABLE_STEP) = d_new_address | PERMISSION_MASK_RW;
+        VirtualAddressCreatePhysical(d_new_address, d_new_address);
         // update
         d_base = d_new_address;
     }
@@ -309,7 +321,7 @@ int MappingIdentityRange(const UINTN begin, const UINTN end) {
         print_string_c("\r\n");
         if (status) {
             print_string_c(
-                "ERROR: kernel_stack_bottom mapping kernel_stack_top Of VirtualAddressCreatePhysical failure! \r\n");
+                "ERROR: MappingIdentityRange VirtualAddressCreatePhysical failure! \r\n");
             return status;
         }
         bottom_page_start += PAGE_SIZE;
@@ -331,7 +343,7 @@ int CheckKernelMainAddress(const BOOT_INFO *boot_info, const UINTN kernel_main_a
     print_string_c("\r\n");
     if (kernel_main_address >= boot_info->image_base && kernel_main_address < boot_info->image_base + boot_info->
         image_size) {
-        print_string_c("INFO: KernelMain address In BaseAddress \r\n");
+        print_string_c("INFO: KernelMain address In BaseAddress Pass! \r\n");
         return SUCCESSFUL;
     }
     print_string_c("ERROR: CheckKernelMainAddress No Pass! \r\n");
@@ -350,13 +362,43 @@ int CheckKernelStackAddress(const UINTN kernel_stack_bottom, const UINTN kernel_
     print_hex64_string(stack_val_address);
     print_string_c("\r\n");
     if (kernel_stack_bottom <= stack_val_address && stack_val_address < kernel_stack_top) {
-        print_string_c("INFO: stack_val_status in stack memory!");
+        print_string_c("INFO: stack_val_status in stack memory Pass!");
         print_string_c("\r\n");
         return SUCCESSFUL;
     }
     print_string_c("ERROR: CheckKernelStackAddress No Pass! \r\n");
     return ERROR;
 }
+
+
+int CheckX2XMapping(const UINTN *address_array, const UINTN len) {
+    UINTN pa = 0;
+    for (UINTN i = 0; i < len; i++) {
+        const UINTN current_address = address_array[i];
+        const int status = VirtualAddressMappingPhysical(current_address, &pa);
+        if (status) {
+            print_string_c("ERROR : VirtualAddressMappingPhysical failure:");
+            print_hex64_string(status);
+            print_string_c("\r\n");
+            print_string_c("error address: \r\n");
+            print_hex64_string(current_address);
+            return status;
+        }
+        if (pa != current_address) {
+            print_string_c("ERROR:  VirtualAddressMappingPhysical No Pass! \r\n");
+            print_string_c("Address: \r\n");
+            print_hex64_string(current_address);
+            print_string_c("\r\n");
+            print_string_c("Pa: \r\n");
+            print_hex64_string(current_address);
+            print_string_c("\r\n");
+            return ERROR;
+        }
+    }
+    print_string_c("CheckX2XMapping Pass! \r\n");
+    return SUCCESSFUL;
+}
+
 
 int CheckKernelStackX2XMapping(const UINTN kernel_stack_bottom, const UINTN kernel_stack_top) {
     UINTN pa = 0;
@@ -383,7 +425,6 @@ int CheckKernelStackX2XMapping(const UINTN kernel_stack_bottom, const UINTN kern
         return ERROR;
     }
 
-
     status = VirtualAddressMappingPhysical(kernel_stack_top - 1, &pa);
     print_string_c("INFO: kernel_stack_top mapping:");
     print_hex64_string(pa);
@@ -399,23 +440,7 @@ int CheckKernelStackX2XMapping(const UINTN kernel_stack_bottom, const UINTN kern
     return SUCCESSFUL;
 }
 
-
-// KernelMain 栈帧依然是由 EFI 提供
-// [efi_main]
-// [PrintMemoryMap]
-// [KernelMain]  <- Rsp
-
-// 因为 KernelMain 也是一个函数
-// 它需要储存到内存中 也需要页表
-// 这个页表也是 EFI提供的
-int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p, const UINTN kernel_stack_bottom,
-               const UINTN kernel_stack_top) {
-    int status = 0;
-    if ((status = CheckKernelMainAddress(boot_info, (UINTN) &KernelMain))) {
-        return status;
-    }
-    // 因为 ExitBootServices 已被调用 所以 Allocate 并不能被调用
-    // 尽量的使用栈 或 外部传递可用空间
+void InitMDescriptor(const BOOT_INFO *boot_info, void *m_descriptor_p) {
     EFI_MEMORY_DESCRIPTOR *descriptors = boot_info->buffer_address;
     const UINTN total_count = boot_info->size / boot_info->descriptor_size;
     m_descriptor = m_descriptor_p; // 外部申请的足够大的内存 2kb
@@ -432,6 +457,23 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p, const UINTN ker
             m_descriptor->map_idxs[m_descriptor->map_idexs_len++] = i;
         }
     }
+}
+
+// KernelMain 栈帧依然是由 EFI 提供
+// [efi_main]
+// [PrintMemoryMap]
+// [KernelMain]  <- Rsp
+// 因为 KernelMain 也是一个函数
+// 它需要储存到内存中 也需要页表
+// 这个页表也是 EFI提供的
+int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p, const UINTN kernel_stack_bottom,
+               const UINTN kernel_stack_top) {
+    int status = 0;
+    if ((status = CheckKernelMainAddress(boot_info, (UINTN) &KernelMain))) {
+        return status;
+    }
+    InitMDescriptor(boot_info, m_descriptor_p);
+    // 因为 ExitBootServices 已被调用 所以 Allocate 并不能被调用
     status = AllocatePage(&PML4PhysicalStartAddressRootTable); // 4kb
     if (status) {
         print_string_c("ERROR: Allocate PML4 Table failure!\r\n");
@@ -445,13 +487,27 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p, const UINTN ker
     if ((status = CheckKernelStackAddress(kernel_stack_bottom, kernel_stack_top, (UINTN) &status))) {
         return status;
     }
-    // Maping Kernel Stack
-    status = MappingIdentityRange(kernel_stack_bottom, kernel_stack_top);
+    // Mapping All Image
+    status = MappingIdentityRange(boot_info->image_base, boot_info->image_base + boot_info->image_size);
     if (status) {
         print_string_c("ERROR: MappingKernelStack failure!\r\n");
         return status;
     }
-    if ((status = CheckKernelStackX2XMapping(kernel_stack_bottom, kernel_stack_top))) {
+    // (UINTN)&PML4PhysicalStartAddressRootTable 这个是全局变量(存储这个变量的地址) 它是属于 image 范围的
+    // PML4PhysicalStartAddressRootTable 属储存的 value 并不是属于
+    // 也就是 我们要使用CR3 更新 那么也要映射这个地址
+    status = VirtualAddressCreatePhysical(PML4PhysicalStartAddressRootTable, PML4PhysicalStartAddressRootTable);
+    if (status) {
+        print_string_c(
+            "ERROR: PML4PhysicalStartAddressRootTable MappingIdentityRange VirtualAddressCreatePhysical failure! \r\n");
+        return status;
+    }
+    const UINTN address_[] = {
+        boot_info->image_base, (UINTN) &KernelMain, (UINTN) &VirtualAddressCreatePhysical,
+        (UINTN) &PML4PhysicalStartAddressRootTable,
+        (UINTN) &status, boot_info->image_base + boot_info->image_size - 1,(UINTN)&PML4PhysicalStartAddressRootTable
+    };
+    if ((status = CheckX2XMapping(address_, sizeof(address_) / sizeof(UINTN)))) {
         return status;
     }
     return status;

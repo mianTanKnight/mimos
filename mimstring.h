@@ -54,25 +54,6 @@ static UINTN append_ascii2string(
     return pos;
 }
 
-// static UINTN u64_to_hex(CHAR16 *buffer, UINT64 value) {
-//     static const CHAR16 digits[] = {
-//         '0', '1', '2', '3',
-//         '4', '5', '6', '7',
-//         '8', '9', 'A', 'B',
-//         'C', 'D', 'E', 'F'
-//     };
-//     buffer[0] = '0';
-//     buffer[1] = 'x';
-//
-//     for (UINTN i = 0; i < 16; i++) {
-//         const UINTN shift = (15 - i) * 4;
-//         const UINTN index = (value >> shift) & 0xF;
-//         buffer[i + 2] = digits[index];
-//     }
-//     buffer[18] = 0;
-//     return 18;
-// }
-
 static UINTN append_hex642string(
     char *dst,
     UINTN pos,
@@ -92,7 +73,6 @@ static UINTN append_hex642string(
     return pos;
 }
 
-
 static UINTN append_hex64(
     CHAR16 *dst,
     UINTN pos,
@@ -107,11 +87,9 @@ static UINTN append_hex64(
 
     dst[pos++] = '0';
     dst[pos++] = 'x';
-
     for (INT32 shift = 60; shift >= 0; shift -= 4) {
         dst[pos++] = digits[(value >> shift) & 0xF];
     }
-
     return pos;
 }
 

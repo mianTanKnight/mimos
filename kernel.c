@@ -7,6 +7,7 @@
 
 
 #define SUCCESSFUL 0
+#define ERROR 1;
 #define PAGE_SIZE 4096ULL
 //  Microsoft x64 ABI
 typedef unsigned long long EFI_STATUS;
@@ -78,6 +79,9 @@ typedef struct {
     UINTN descriptor_size;
     UINT32 descriptor_version;
     UINTN total_pages;
+    // Image
+    UINTN image_base;
+    UINTN image_size;
 } BOOT_INFO;
 
 typedef EFI_STATUS (*EFI_GET_MEMORY_MAP)(
@@ -296,10 +300,10 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
 }
 
 
-int MappingKernelStack(const UINTN kernel_stack_bottom, const UINTN kernel_stack_top) {
+int MappingIdentityRange(const UINTN begin, const UINTN end) {
     int status = 0;
-    UINTN bottom_page_start = kernel_stack_bottom & ~(PAGE_SIZE - 1ULL);
-    while (bottom_page_start < kernel_stack_top) {
+    UINTN bottom_page_start = begin & ~(PAGE_SIZE - 1ULL);
+    while (bottom_page_start < end) {
         status = VirtualAddressCreatePhysical(bottom_page_start, bottom_page_start);
         print_hex64_string(bottom_page_start);
         print_string_c("\r\n");
@@ -314,6 +318,88 @@ int MappingKernelStack(const UINTN kernel_stack_bottom, const UINTN kernel_stack
 }
 
 
+int CheckKernelMainAddress(const BOOT_INFO *boot_info, const UINTN kernel_main_address) {
+    print_string_c("INFO: ImageBase:");
+    print_hex64_string(boot_info->image_base);
+    print_string_c("\r\n");
+    print_string_c("INFO: ImageSize:");
+    print_hex64_string(boot_info->image_size);
+    print_string_c("\r\n");
+    print_string_c("INFO: KernelMain address:");
+    // UINTN kernel_main_address = (UINTN) &KernelMain;
+    print_hex64_string(kernel_main_address);
+    print_string_c("\r\n");
+    if (kernel_main_address >= boot_info->image_base && kernel_main_address < boot_info->image_base + boot_info->
+        image_size) {
+        print_string_c("INFO: KernelMain address In BaseAddress \r\n");
+        return SUCCESSFUL;
+    }
+    print_string_c("ERROR: CheckKernelMainAddress No Pass! \r\n");
+    return ERROR;
+}
+
+int CheckKernelStackAddress(const UINTN kernel_stack_bottom, const UINTN kernel_stack_top,
+                            const UINTN stack_val_address) {
+    print_string_c("INFO: kernel_stack_bottom:");
+    print_hex64_string(kernel_stack_bottom);
+    print_string_c("\r\n");
+    print_string_c("INFO: kernel_stack_top:");
+    print_hex64_string(kernel_stack_top);
+    print_string_c("\r\n");
+    print_string_c("INFO: stack_val_status:");
+    print_hex64_string(stack_val_address);
+    print_string_c("\r\n");
+    if (kernel_stack_bottom <= stack_val_address && stack_val_address < kernel_stack_top) {
+        print_string_c("INFO: stack_val_status in stack memory!");
+        print_string_c("\r\n");
+        return SUCCESSFUL;
+    }
+    print_string_c("ERROR: CheckKernelStackAddress No Pass! \r\n");
+    return ERROR;
+}
+
+int CheckKernelStackX2XMapping(const UINTN kernel_stack_bottom, const UINTN kernel_stack_top) {
+    UINTN pa = 0;
+    int status = VirtualAddressMappingPhysical(kernel_stack_bottom, &pa);
+    print_string_c("INFO: kernel_stack_bottom mapping:");
+    print_hex64_string(pa);
+    print_string_c(",status:");
+    print_hex64_string(status);
+    print_string_c("\r\n");
+    if (pa != kernel_stack_bottom) {
+        print_string_c("ERROR: kernel_stack_bottom  VirtualAddressMappingPhysical No Pass! \r\n");
+        return ERROR;
+    }
+
+    status = VirtualAddressMappingPhysical((UINTN) &status, &pa);
+    print_string_c("INFO: status_val mapping:");
+    print_hex64_string(pa);
+    print_string_c(",status:");
+    print_hex64_string(status);
+    print_string_c("\r\n");
+
+    if (pa != (UINTN) &status) {
+        print_string_c("ERROR: status  VirtualAddressMappingPhysical No Pass! \r\n");
+        return ERROR;
+    }
+
+
+    status = VirtualAddressMappingPhysical(kernel_stack_top - 1, &pa);
+    print_string_c("INFO: kernel_stack_top mapping:");
+    print_hex64_string(pa);
+    print_string_c(",status:");
+    print_hex64_string(status);
+    print_string_c("\r\n");
+
+    if (pa != kernel_stack_top - 1) {
+        print_string_c("ERROR: status  VirtualAddressMappingPhysical No Pass! \r\n");
+        return ERROR;
+    }
+
+    return SUCCESSFUL;
+}
+
+
 // KernelMain 栈帧依然是由 EFI 提供
 // [efi_main]
 // [PrintMemoryMap]
@@ -325,6 +411,9 @@ int MappingKernelStack(const UINTN kernel_stack_bottom, const UINTN kernel_stack
 int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p, const UINTN kernel_stack_bottom,
                const UINTN kernel_stack_top) {
     int status = 0;
+    if ((status = CheckKernelMainAddress(boot_info, (UINTN) &KernelMain))) {
+        return status;
+    }
     // 因为 ExitBootServices 已被调用 所以 Allocate 并不能被调用
     // 尽量的使用栈 或 外部传递可用空间
     EFI_MEMORY_DESCRIPTOR *descriptors = boot_info->buffer_address;
@@ -353,23 +442,18 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p, const UINTN ker
     //  &PML4PhysicalStartAddress 会转换成一个指针  PML4PhysicalStartAddress_Point_Variable -> Value(PML4PhysicalStartAddress(变量地址))
     //  (void *)PML4PhysicalStartAddress 会先做左值转换 取出 Value (PML4 Table的物理地址) 再转换成一个指针. 这是我们希望的效果
     memset((void *) PML4PhysicalStartAddressRootTable, 0, PAGE_SIZE); // set 0
-
-
-    print_string_c("INFO: kernel_stack_bottom:");
-    print_hex64_string(kernel_stack_bottom);
-    print_string_c("\r\n");
-    print_string_c("INFO: kernel_stack_top:");
-    print_hex64_string(kernel_stack_top);
-    print_string_c("\r\n");
-    const UINTN status_stack_val_address = (UINTN) &status;
-    print_string_c("INFO: stack_val_status:");
-    print_hex64_string(status_stack_val_address);
-    print_string_c("\r\n");
-    if (kernel_stack_bottom <= status_stack_val_address && status_stack_val_address < kernel_stack_top) {
-        print_string_c("INFO: stack_val_status in stack memory!");
+    if ((status = CheckKernelStackAddress(kernel_stack_bottom, kernel_stack_top, (UINTN) &status))) {
+        return status;
     }
-    MappingKernelStack(kernel_stack_bottom, kernel_stack_top);
-
+    // Maping Kernel Stack
+    status = MappingIdentityRange(kernel_stack_bottom, kernel_stack_top);
+    if (status) {
+        print_string_c("ERROR: MappingKernelStack failure!\r\n");
+        return status;
+    }
+    if ((status = CheckKernelStackX2XMapping(kernel_stack_bottom, kernel_stack_top))) {
+        return status;
+    }
     return status;
 }
 
@@ -379,6 +463,13 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p, const UINTN ker
 #define EFI_INVALID_PARAMETER 0x8000000000000002ULL
 #define EFI_BUFFER_TOO_SMALL  0x8000000000000005ULL
 #define EFI_OUT_OF_RESOURCES  0x8000000000000009ULL
+
+
+typedef EFI_STATUS (*HandleProtocol)(
+    void *Handle, // 查询哪个对象？
+    void *Protocol, // 查询该对象的什么信息？
+    void **Interface // 查询结果保存在哪里？
+);
 
 
 // Physical Memory Layout:
@@ -393,6 +484,33 @@ EFI_STATUS PrintMemoryMap(void *image_handle,
                           EFI_TEXT_STRING output,
                           void *boot_info) {
     void *boot_services = *(void **) ((UINT8 *) efi_sys_table + 0x60); // EFI_BOOT_SERVICES   *BootServices;
+
+    // Get imageBase and imageSize
+    EFI_STATUS status = EFI_SUCCESS;
+    struct {
+        unsigned long Data1;
+        unsigned short Data2;
+        unsigned short Data3;
+        unsigned char Data4[8];
+    } guid = {
+        0x5B1B31A1,
+        0x9562,
+        0x11D2,
+        {0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}
+    };
+    const HandleProtocol protocol_func = *(HandleProtocol *) ((UINT8 *) boot_services + 0x98);
+    // 传递一个 void ** 得到的 interface 内存对象由函数方管理, copy 出需要的数据
+    void *interface = NULL;
+    status = protocol_func(image_handle, &guid, &interface);
+    if (status != EFI_SUCCESS) {
+        print_string_c("Error: protocol call error status:");
+        print_hex64_string(status);
+        print_string_c("\r\n");
+        return EFI_LOAD_ERROR;
+    }
+    const UINTN imageBase = *(UINTN *) (interface + 0x40);
+    const UINTN imageSize = *(UINTN *) (interface + 0x48);
+
     const EFI_GET_MEMORY_MAP get_memory_map = *(EFI_GET_MEMORY_MAP *) ((UINT8 *) boot_services + 0x38);
     const EFI_FREE_POOL free_func = *(EFI_FREE_POOL *) ((UINT8 *) boot_services + 0x48);
     if (!free_func) return EFI_LOAD_ERROR;
@@ -401,7 +519,7 @@ EFI_STATUS PrintMemoryMap(void *image_handle,
     UINTN map_key = 0;
     UINTN descriptor_size = 0;
     UINT32 descriptor_version = 0;
-    EFI_STATUS status = get_memory_map(&size,NULL, &map_key, &descriptor_size, &descriptor_version);
+    status = get_memory_map(&size,NULL, &map_key, &descriptor_size, &descriptor_version);
     if (status != EFI_BUFFER_TOO_SMALL) return 1;
     const EFI_ALLOCATE_POOL allocate_pool = *(EFI_ALLOCATE_POOL *) ((UINT8 *) boot_services + 0x40);
     void *memory_map = NULL;
@@ -494,5 +612,7 @@ EFI_STATUS PrintMemoryMap(void *image_handle,
     bootinfo->total_pages = total_pages_count;
     bootinfo->descriptor_size = descriptor_size;
     bootinfo->descriptor_version = descriptor_version;
+    bootinfo->image_base = imageBase;
+    bootinfo->image_size = imageSize;
     return status;
 }

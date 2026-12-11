@@ -1,28 +1,31 @@
-[INFO]  [IMAGE] base=504233984 
- size_bytes=40960 
- KernelMain=504244624 
+[INFO]  [IMAGE] base=000000001E70B000 
+size_bytes=000000000000A000 
+KernelMain=000000001E70D9F0 
 
 [PASS]  [IMAGE] KernelMain within image
-[INFO]  [TABLE] PML4 root_pa=4096 
-
-[INFO]  [STACK] bottom=504254464 
- top_exclusive=504270848 
- &status=504270764 
+[ALLOC] Start=0000000000000000 Offset=1 PA=0000000000000000
+[ALLOC] Start=0000000000000000 Offset=2 PA=0000000000001000
+[INFO]  [TABLE] PML4 root_pa=0000000000001000 
+[INFO]  [STACK] bottom=000000001E710000 
+ top_exclusive=000000001E714000 
+ &status=510738348 
 
 [PASS]  [STACK] &status within stack
-[INFO]  [RANGE] begin=504233984 
- end_exclusive=504274944 
-
-[INFO]  [TABLE] link PDPT va=504233984, pdpt_new_address=12288 
-[INFO]  [TABLE] link PD va=12288, pd_new_address=16384 
-[INFO]  [TABLE] link PT va=16384, d_new_address=20480 
-[INFO]  [TABLE] return PT va=16384, d_new_address=20480 
-[INFO]  [TABLE] return PD va=12288, pd_new_address=16384 
-[INFO]  [TABLE] link PT va=504233984, d_new_address=24576 
-[INFO]  [TABLE] return PT va=504233984, d_new_address=24576 
-[PASS]  [CHECK] identity mappings checked=4 
-
+[ALLOC] Start=0000000000000000 Offset=3 PA=0000000000002000
+[ALLOC] Start=0000000000000000 Offset=4 PA=0000000000003000
+[INFO]  [TABLE] link PDPT va=0000000000002000, pdpt_new_address=12288 
+[ALLOC] Start=0000000000000000 Offset=5 PA=0000000000004000
+[INFO]  [TABLE] link PD va=0000000000003000, pd_new_address=0000000000004000 
+[ALLOC] Start=0000000000000000 Offset=6 PA=0000000000005000
+[INFO]  [TABLE] link PT va=0000000000004000, d_new_address=0000000000005000 
+[INFO]  [TABLE] return PT va=0000000000004000, d_new_address=0000000000005000 
+[INFO]  [TABLE] return PD va=0000000000003000, pd_new_address=16384 
+[INFO] [RANGE] begin=000000001E70B000 
+end_exclusive=000000001E715000 
+[ALLOC] Start=0000000000000000 Offset=7 PA=0000000000006000
+[INFO]  [TABLE] link PT va=000000001E70B000, d_new_address=0000000000006000 
+[INFO]  [TABLE] return PT va=000000001E70B000, d_new_address=0000000000006000 
+[PASS]  [CHECK] identity mappings checked=1 
 [INFO]  [RANGE] identity mapping complete
 [INFO]  [CHECK] kernel addresses and PML4
 [PASS]  [CHECK] identity mappings checked=8 
-

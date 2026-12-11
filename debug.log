@@ -1,18 +1,28 @@
-INFO: ImageBase:0x000000001E0E2000
-INFO: ImageSize:0x0000000000009000
-INFO: KernelMain address:0x000000001E0E3F80
-INFO: KernelMain address In BaseAddress Pass! 
-INFO: kernel_stack_bottom:0x000000001E0E6000
-INFO: kernel_stack_top:0x000000001E0EA000
-INFO: stack_val_status:0x000000001E0E9FAC
-INFO: stack_val_status in stack memory Pass!
-0x000000001E0E2000
-0x000000001E0E3000
-0x000000001E0E4000
-0x000000001E0E5000
-0x000000001E0E6000
-0x000000001E0E7000
-0x000000001E0E8000
-0x000000001E0E9000
-0x000000001E0EA000
-CheckX2XMapping Pass! 
+[INFO]  [IMAGE] base=504233984 
+ size_bytes=40960 
+ KernelMain=504244624 
+
+[PASS]  [IMAGE] KernelMain within image
+[INFO]  [TABLE] PML4 root_pa=4096 
+
+[INFO]  [STACK] bottom=504254464 
+ top_exclusive=504270848 
+ &status=504270764 
+
+[PASS]  [STACK] &status within stack
+[INFO]  [RANGE] begin=504233984 
+ end_exclusive=504274944 
+
+[INFO]  [TABLE] link PDPT va=504233984, pdpt_new_address=12288 
+[INFO]  [TABLE] link PD va=12288, pd_new_address=16384 
+[INFO]  [TABLE] link PT va=16384, d_new_address=20480 
+[INFO]  [TABLE] return PT va=16384, d_new_address=20480 
+[INFO]  [TABLE] return PD va=12288, pd_new_address=16384 
+[INFO]  [TABLE] link PT va=504233984, d_new_address=24576 
+[INFO]  [TABLE] return PT va=504233984, d_new_address=24576 
+[PASS]  [CHECK] identity mappings checked=4 
+
+[INFO]  [RANGE] identity mapping complete
+[INFO]  [CHECK] kernel addresses and PML4
+[PASS]  [CHECK] identity mappings checked=8 
+

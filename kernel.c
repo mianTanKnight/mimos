@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include "mimint.h"
 #include "mimstring.h"
+#include "log.h"
 
 
 #define SUCCESSFUL 0
@@ -211,9 +212,9 @@ int VirtualAddressParser(const UINTN va, VIRTUAL_ADDRESS_PARSER *vap) {
     return 0;
 }
 
-
 #define VA_NO_MAPPING 1
 #define VA_NO_MAPPING_ROOT_TABLE 2
+#define VA_RECURSION_MAX_ARRAY_COUNT 3
 
 int VirtualAddressMappingPhysical(const UINTN va, UINTN *pa) {
     if (!PML4PhysicalStartAddressRootTable)
@@ -239,7 +240,6 @@ int VirtualAddressMappingPhysical(const UINTN va, UINTN *pa) {
     return SUCCESSFUL;
 }
 
-
 // VirtualAddressCreatePhysical 是一个递归函数(或者说是递归思想)
 // 例如-> 0x1000 -> 0x1000
 // PML4[0](储存着 PDPT[0] 地址 0x2000) -> PDPT[0](储存着 PD[0] 地址 0x3000) -> PD[0](储存着 D[0] 地址 0x4000) -> D[1]
@@ -248,7 +248,10 @@ int VirtualAddressMappingPhysical(const UINTN va, UINTN *pa) {
 // 0x2000 也需要 VirtualAddressCreatePhysical
 // 这就是典型的 VirtualAddressCreatePhysical 内部实现中 也存在条件情况 调用自身(VirtualAddressCreatePhysical)
 
-int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
+// va : VirtualAddress
+// pa : PyhsicalAddress
+// res_address (Array): Recursion Create Address
+int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa, UINTN rs_array[], UINTN *current_idx, const UINTN len) {
     if (!PML4PhysicalStartAddressRootTable) return VA_NO_MAPPING_ROOT_TABLE;
     VIRTUAL_ADDRESS_PARSER vpa = {0};
     VirtualAddressParser(va, &vpa);
@@ -261,13 +264,28 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
         // create new table
         status = AllocatePage(&pdpt_new_address);
         if (status) {
-            print_string_c("PDPT Create Table Of AllocatePage failure!");
+            SimplePrint2Log("[ERROR] [ALLOC] PDPT va=%llu status=%hhd \r\n", va, status);
             return status;
         }
         memset((void *) pdpt_new_address, 0, PAGE_SIZE);
         *(UINTN *) (PML4PhysicalStartAddressRootTable + vpa.PML4Index * TABLE_STEP) =
                 pdpt_new_address | PERMISSION_MASK_RW;
-        VirtualAddressCreatePhysical(pdpt_new_address, pdpt_new_address);
+        SimplePrint2Log("[INFO]  [TABLE] link PDPT va=%llu, pdpt_new_address=%llu \r\n", va, pdpt_new_address);
+        status = VirtualAddressCreatePhysical(pdpt_new_address, pdpt_new_address, rs_array, current_idx, len);
+        if (status) {
+            SimplePrint2Log("[ERROR] [TABLE] map PDPT table_pa=%llu, status=%hhd \r\n", pdpt_new_address, status);
+            return status;
+        }
+        if (len > 0) {
+            if (*current_idx >= len) {
+                SimplePrint2Log("[ERROR] [TRACE] PDPT buffer full count=%llu \r\n", *current_idx);
+                SimplePrint2Log("capacity=%llu \r\n", len);
+                SimplePrint2Log("table_pa=%llu \r\n", pdpt_new_address);
+                return VA_RECURSION_MAX_ARRAY_COUNT;
+            }
+            rs_array[*current_idx] = pdpt_new_address;
+            *current_idx = *current_idx + 1;
+        }
         // update
         pdpt_base = pdpt_new_address;
     }
@@ -279,13 +297,28 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
         // create new table
         status = AllocatePage(&pd_new_address);
         if (status) {
-            print_string_c("PD Create Table Of AllocatePage failure!");
+            SimplePrint2Log("[ERROR] [ALLOC] PD va=%llu status=%hhd \r\n", va, status);
             return status;
         }
         memset((void *) pd_new_address, 0, PAGE_SIZE);
         *(UINTN *) (pdpt_base + vpa.PDPTIndex * TABLE_STEP) = pd_new_address | PERMISSION_MASK_RW;
-        VirtualAddressCreatePhysical(pd_new_address, pd_new_address);
-        // update
+        SimplePrint2Log("[INFO]  [TABLE] link PD va=%llu, pd_new_address=%llu \r\n", va, pd_new_address);
+        status = VirtualAddressCreatePhysical(pd_new_address, pd_new_address, rs_array, current_idx, len);
+        if (status) {
+            SimplePrint2Log("[ERROR] [TABLE] map PD table_pa=%llu status=%hhd \r\n", pd_new_address, status);
+            return status;
+        }
+        SimplePrint2Log("[INFO]  [TABLE] return PD va=%llu, pd_new_address=%llu \r\n", va, pd_new_address);
+        if (len > 0) {
+            if (*current_idx >= len) {
+                SimplePrint2Log("[ERROR] [TRACE] PD buffer full count=%llu \r\n", *current_idx);
+                SimplePrint2Log("capacity=%llu \r\n", len);
+                SimplePrint2Log("table_pa=%llu \r\n", pd_new_address);
+                return VA_RECURSION_MAX_ARRAY_COUNT;
+            }
+            rs_array[*current_idx] = pd_new_address;
+            *current_idx = *current_idx + 1;
+        }
         pd_base = pd_new_address;
     }
 
@@ -296,13 +329,28 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
         // create new table
         status = AllocatePage(&d_new_address);
         if (status) {
-            print_string_c("D Create Table Of AllocatePage failure!");
+            SimplePrint2Log("[ERROR] [ALLOC] PT va=%llu, pd_new_address=%hhd \r\n", va, status);
             return status;
         }
         memset((void *) d_new_address, 0, PAGE_SIZE);
         *(UINTN *) (pd_base + vpa.PDIndex * TABLE_STEP) = d_new_address | PERMISSION_MASK_RW;
-        VirtualAddressCreatePhysical(d_new_address, d_new_address);
-        // update
+        SimplePrint2Log("[INFO]  [TABLE] link PT va=%llu, d_new_address=%llu \r\n", va, d_new_address);
+        status = VirtualAddressCreatePhysical(d_new_address, d_new_address,rs_array, current_idx, len);
+        if (status) {
+            SimplePrint2Log("[ERROR] [TABLE] map PT table_pa=%llu, status=%hhd \r\n ", d_new_address, status);
+            return status;
+        }
+        SimplePrint2Log("[INFO]  [TABLE] return PT va=%llu, d_new_address=%llu \r\n", va, d_new_address);
+        if (len > 0) {
+            if (*current_idx >= len) {
+                SimplePrint2Log("[ERROR] [TRACE] PT buffer full count= %llu \r\n", *current_idx);
+                SimplePrint2Log("capacity=%llu \r\n", len);
+                SimplePrint2Log("table_pa=%llu \r\n", d_new_address);
+                return VA_RECURSION_MAX_ARRAY_COUNT;
+            }
+            rs_array[*current_idx] = d_new_address;
+            *current_idx = *current_idx + 1;
+        }
         d_base = d_new_address;
     }
 
@@ -311,129 +359,117 @@ int VirtualAddressCreatePhysical(const UINTN va, const UINTN pa) {
     return status;
 }
 
-
-int MappingIdentityRange(const UINTN begin, const UINTN end) {
-    int status = 0;
-    UINTN bottom_page_start = begin & ~(PAGE_SIZE - 1ULL);
-    while (bottom_page_start < end) {
-        status = VirtualAddressCreatePhysical(bottom_page_start, bottom_page_start);
-        print_hex64_string(bottom_page_start);
-        print_string_c("\r\n");
-        if (status) {
-            print_string_c(
-                "ERROR: MappingIdentityRange VirtualAddressCreatePhysical failure! \r\n");
-            return status;
-        }
-        bottom_page_start += PAGE_SIZE;
-    }
-    return status;
-}
-
-
-int CheckKernelMainAddress(const BOOT_INFO *boot_info, const UINTN kernel_main_address) {
-    print_string_c("INFO: ImageBase:");
-    print_hex64_string(boot_info->image_base);
-    print_string_c("\r\n");
-    print_string_c("INFO: ImageSize:");
-    print_hex64_string(boot_info->image_size);
-    print_string_c("\r\n");
-    print_string_c("INFO: KernelMain address:");
-    // UINTN kernel_main_address = (UINTN) &KernelMain;
-    print_hex64_string(kernel_main_address);
-    print_string_c("\r\n");
-    if (kernel_main_address >= boot_info->image_base && kernel_main_address < boot_info->image_base + boot_info->
-        image_size) {
-        print_string_c("INFO: KernelMain address In BaseAddress Pass! \r\n");
-        return SUCCESSFUL;
-    }
-    print_string_c("ERROR: CheckKernelMainAddress No Pass! \r\n");
-    return ERROR;
-}
-
-int CheckKernelStackAddress(const UINTN kernel_stack_bottom, const UINTN kernel_stack_top,
-                            const UINTN stack_val_address) {
-    print_string_c("INFO: kernel_stack_bottom:");
-    print_hex64_string(kernel_stack_bottom);
-    print_string_c("\r\n");
-    print_string_c("INFO: kernel_stack_top:");
-    print_hex64_string(kernel_stack_top);
-    print_string_c("\r\n");
-    print_string_c("INFO: stack_val_status:");
-    print_hex64_string(stack_val_address);
-    print_string_c("\r\n");
-    if (kernel_stack_bottom <= stack_val_address && stack_val_address < kernel_stack_top) {
-        print_string_c("INFO: stack_val_status in stack memory Pass!");
-        print_string_c("\r\n");
-        return SUCCESSFUL;
-    }
-    print_string_c("ERROR: CheckKernelStackAddress No Pass! \r\n");
-    return ERROR;
-}
-
-
-int CheckX2XMapping(const UINTN *address_array, const UINTN len) {
+int CheckX2XMapping(const UINTN address_array[], const UINTN len) {
     UINTN pa = 0;
     for (UINTN i = 0; i < len; i++) {
         const UINTN current_address = address_array[i];
         const int status = VirtualAddressMappingPhysical(current_address, &pa);
         if (status) {
-            print_string_c("ERROR : VirtualAddressMappingPhysical failure:");
-            print_hex64_string(status);
-            print_string_c("\r\n");
-            print_string_c("error address: \r\n");
-            print_hex64_string(current_address);
+            SimplePrint2Log("[ERROR] [CHECK] lookup failed index=%llu \r\n", i);
+            SimplePrint2Log( "va=%llu \r\n", current_address);
+            SimplePrint2Log("status=%hhd \r\n", status);
             return status;
         }
         if (pa != current_address) {
-            print_string_c("ERROR:  VirtualAddressMappingPhysical No Pass! \r\n");
-            print_string_c("Address: \r\n");
-            print_hex64_string(current_address);
-            print_string_c("\r\n");
-            print_string_c("Pa: \r\n");
-            print_hex64_string(current_address);
+            SimplePrint2Log("[ERROR] [CHECK] identity mismatch index=%llu \r\n", i);
+            SimplePrint2Log(" va=%llu \r\n", current_address);
+            SimplePrint2Log(" pa=%llu \r\n", pa);
             print_string_c("\r\n");
             return ERROR;
         }
     }
-    print_string_c("CheckX2XMapping Pass! \r\n");
+    if (len > 0) {
+        SimplePrint2Log("[PASS]  [CHECK] identity mappings checked=%llu \r\n", len);
+        print_string_c("\r\n");
+    }
     return SUCCESSFUL;
 }
+
+int MappingIdentityRange(const UINTN begin, const UINTN end) {
+    int status = 0;
+    UINTN bottom_page_start = begin & ~(PAGE_SIZE - 1ULL);
+    UINTN rs = 0;
+    const UINTN len = PAGE_SIZE / sizeof(UINTN);
+    status = AllocatePage(&rs);
+    if (status) {
+        SimplePrint2Log("[ERROR] [ALLOC] trace buffer for range begin=%llu, status=%hhd \r\n", begin, status);
+        return status;
+    }
+    SimplePrint2Log("[INFO]  [RANGE] begin=%llu \r\n", begin);
+    SimplePrint2Log(" end_exclusive=%llu \r\n", end);
+    print_string_c("\r\n");
+    while (bottom_page_start < end) {
+        UINTN rs_start_idx = 0;
+        status = VirtualAddressCreatePhysical(bottom_page_start, bottom_page_start, (UINTN *) rs, &rs_start_idx, len);
+        if (status) {
+            SimplePrint2Log("[ERROR] [RANGE] create va=%llu, status=%hhd \r\n", bottom_page_start, status);
+            return status;
+        }
+        status = CheckX2XMapping((UINTN *) rs,rs_start_idx);
+        if (status) {
+            SimplePrint2Log("[ERROR] [RANGE] verify child tables for va=%llu, status=%hhd \r\n", bottom_page_start, status);
+            return status;
+        }
+        bottom_page_start += PAGE_SIZE;
+    }
+    print_string_c("[INFO]  [RANGE] identity mapping complete\r\n");
+    return status;
+}
+
+
+int CheckKernelMainAddress(const BOOT_INFO *boot_info, const UINTN kernel_main_address) {
+    SimplePrint2Log("[INFO]  [IMAGE] base=%llu \r\n", boot_info->image_base);
+    SimplePrint2Log(" size_bytes=%llu \r\n", boot_info->image_size);
+    SimplePrint2Log(" KernelMain=%llu \r\n", kernel_main_address);
+    print_string_c("\r\n");
+    // UINTN kernel_main_address = (UINTN) &KernelMain;
+    if (kernel_main_address >= boot_info->image_base && kernel_main_address < boot_info->image_base + boot_info->
+        image_size) {
+        print_string_c("[PASS]  [IMAGE] KernelMain within image\r\n");
+        return SUCCESSFUL;
+    }
+    print_string_c("[ERROR] [IMAGE] KernelMain outside image\r\n");
+    return ERROR;
+}
+
+int CheckKernelStackAddress(const UINTN kernel_stack_bottom, const UINTN kernel_stack_top,
+                            const UINTN stack_val_address) {
+    SimplePrint2Log("[INFO]  [STACK] bottom=%llu \r\n", kernel_stack_bottom);
+    SimplePrint2Log(" top_exclusive=%llu \r\n", kernel_stack_top);
+    SimplePrint2Log(" &status=%llu \r\n", stack_val_address);
+    print_string_c("\r\n");
+    if (kernel_stack_bottom <= stack_val_address && stack_val_address < kernel_stack_top) {
+        print_string_c("[PASS]  [STACK] &status within stack\r\n");
+        return SUCCESSFUL;
+    }
+    print_string_c("[ERROR] [STACK] &status outside stack\r\n");
+    return ERROR;
+}
+
 
 
 int CheckKernelStackX2XMapping(const UINTN kernel_stack_bottom, const UINTN kernel_stack_top) {
     UINTN pa = 0;
     int status = VirtualAddressMappingPhysical(kernel_stack_bottom, &pa);
-    print_string_c("INFO: kernel_stack_bottom mapping:");
-    print_hex64_string(pa);
-    print_string_c(",status:");
-    print_hex64_string(status);
-    print_string_c("\r\n");
+    SimplePrint2Log("[INFO]  [STACK] bottom va=%llu, pa=%llu, status=%hhd \r\n", kernel_stack_bottom, pa, status);
     if (pa != kernel_stack_bottom) {
-        print_string_c("ERROR: kernel_stack_bottom  VirtualAddressMappingPhysical No Pass! \r\n");
+        print_string_c("[ERROR] [STACK] bottom identity check failed\r\n");
         return ERROR;
     }
 
     status = VirtualAddressMappingPhysical((UINTN) &status, &pa);
-    print_string_c("INFO: status_val mapping:");
-    print_hex64_string(pa);
-    print_string_c(",status:");
-    print_hex64_string(status);
-    print_string_c("\r\n");
+    SimplePrint2Log("[INFO]  [STACK] &status va=%llu, pa=%llu, status=%hhd \r\n", (UINTN) &status, pa, status);
 
     if (pa != (UINTN) &status) {
-        print_string_c("ERROR: status  VirtualAddressMappingPhysical No Pass! \r\n");
+        print_string_c("[ERROR] [STACK] &status identity check failed\r\n");
         return ERROR;
     }
 
     status = VirtualAddressMappingPhysical(kernel_stack_top - 1, &pa);
-    print_string_c("INFO: kernel_stack_top mapping:");
-    print_hex64_string(pa);
-    print_string_c(",status:");
-    print_hex64_string(status);
-    print_string_c("\r\n");
+    SimplePrint2Log("[INFO]  [STACK] top-1 va=%llu, pa=%llu, status=%hhd \r\n", kernel_stack_top - 1, pa, status);
 
     if (pa != kernel_stack_top - 1) {
-        print_string_c("ERROR: status  VirtualAddressMappingPhysical No Pass! \r\n");
+        print_string_c("[ERROR] [STACK] top-1 identity check failed\r\n");
         return ERROR;
     }
 
@@ -476,7 +512,8 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p, const UINTN ker
     // 因为 ExitBootServices 已被调用 所以 Allocate 并不能被调用
     status = AllocatePage(&PML4PhysicalStartAddressRootTable); // 4kb
     if (status) {
-        print_string_c("ERROR: Allocate PML4 Table failure!\r\n");
+        SimplePrint2Log("[ERROR] [ALLOC] PML4 status=%hhd \r\n", status);
+        print_string_c("\r\n");
         return status;
     }
     //  PML4PhysicalStartAddress 是一个变量 它有值 值是 PML4的物理地址
@@ -484,29 +521,32 @@ int KernelMain(const BOOT_INFO *boot_info, void *m_descriptor_p, const UINTN ker
     //  &PML4PhysicalStartAddress 会转换成一个指针  PML4PhysicalStartAddress_Point_Variable -> Value(PML4PhysicalStartAddress(变量地址))
     //  (void *)PML4PhysicalStartAddress 会先做左值转换 取出 Value (PML4 Table的物理地址) 再转换成一个指针. 这是我们希望的效果
     memset((void *) PML4PhysicalStartAddressRootTable, 0, PAGE_SIZE); // set 0
+    SimplePrint2Log("[INFO]  [TABLE] PML4 root_pa=%llu \r\n", PML4PhysicalStartAddressRootTable);
+    print_string_c("\r\n");
     if ((status = CheckKernelStackAddress(kernel_stack_bottom, kernel_stack_top, (UINTN) &status))) {
         return status;
     }
     // Mapping All Image
     status = MappingIdentityRange(boot_info->image_base, boot_info->image_base + boot_info->image_size);
     if (status) {
-        print_string_c("ERROR: MappingKernelStack failure!\r\n");
+        SimplePrint2Log("[ERROR] [IMAGE] map image base=%llu, status=%hhd \r\n", boot_info->image_base, status);
         return status;
     }
     // (UINTN)&PML4PhysicalStartAddressRootTable 这个是全局变量(存储这个变量的地址) 它是属于 image 范围的
     // PML4PhysicalStartAddressRootTable 属储存的 value 并不是属于
     // 也就是 我们要使用CR3 更新 那么也要映射这个地址
-    status = VirtualAddressCreatePhysical(PML4PhysicalStartAddressRootTable, PML4PhysicalStartAddressRootTable);
+    status = VirtualAddressCreatePhysical(PML4PhysicalStartAddressRootTable, PML4PhysicalStartAddressRootTable,NULL,NULL,0);
     if (status) {
-        print_string_c(
-            "ERROR: PML4PhysicalStartAddressRootTable MappingIdentityRange VirtualAddressCreatePhysical failure! \r\n");
+        SimplePrint2Log("[ERROR] [TABLE] map PML4 root_pa=%llu, status=%hhd \r\n", PML4PhysicalStartAddressRootTable, status);
         return status;
     }
     const UINTN address_[] = {
         boot_info->image_base, (UINTN) &KernelMain, (UINTN) &VirtualAddressCreatePhysical,
         (UINTN) &PML4PhysicalStartAddressRootTable,
-        (UINTN) &status, boot_info->image_base + boot_info->image_size - 1,(UINTN)&PML4PhysicalStartAddressRootTable
+        (UINTN) &status, boot_info->image_base + boot_info->image_size - 1, (UINTN) &PML4PhysicalStartAddressRootTable,
+        PML4PhysicalStartAddressRootTable
     };
+    print_string_c("[INFO]  [CHECK] kernel addresses and PML4\r\n");
     if ((status = CheckX2XMapping(address_, sizeof(address_) / sizeof(UINTN)))) {
         return status;
     }
@@ -559,7 +599,7 @@ EFI_STATUS PrintMemoryMap(void *image_handle,
     void *interface = NULL;
     status = protocol_func(image_handle, &guid, &interface);
     if (status != EFI_SUCCESS) {
-        print_string_c("Error: protocol call error status:");
+        print_string_c("[ERROR] [UEFI] HandleProtocol(LoadedImage) status=");
         print_hex64_string(status);
         print_string_c("\r\n");
         return EFI_LOAD_ERROR;

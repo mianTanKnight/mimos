@@ -103,4 +103,6 @@ static void print_hex64_string(const UINT64 value) {
 }
 
 
+
+
 #endif //MIMOS_MINSTRING_H
